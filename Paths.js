@@ -271,6 +271,7 @@ function createCircularPath(createPathCommand, workWidth, workHeight, workDepth,
         }
         curRadius += lineWidth; //increasing the lineWidth for the next loop
     }
+    let postProcessParameters = {depth : workDepth, stepdown: createPathCommand.stepdown};
     let depths = get3dDepths(workWidth, workHeight, workDepth, image, slicedLines, tool);
     return postProcessPath(depths, postProcessParameters);
 }
