@@ -1,14 +1,10 @@
-//const cv = require("./opencv");
-
-let editedImage = cv.Mat;
 let imageLoaded = false;
 let imageLoad = new Image();
-let commandsQueue = [{ "type": "cmdIdentity", "id": 0, "error": "" , "_changed": true}];
-let glBuffers = {};
+let commandsQueue = [{ "type": "cmdInputImage", "id": 0, "error": "" , "_changed": true, "conversionType": new Selectable(["2Gray", "NN Depth"])}];
 let activeCommand = -1;
 let commandIdCount = 1;
-let stepHints = { "kernelSize": "2" };
-let reservedCommandFields = ["type", "error", "id", "imageCache"];
+let stepHints = { "kernelSize": "2", "space": "0.05", "tolerance": "0.01" };
+let reservedCommandFields = ["type", "error", "id", "imageCache", "imageSliced", "done", "processing"];
 
 let inputFile = document.getElementById('fileInput');
 let outputCanvas = document.getElementById('mainCanvas');
@@ -32,27 +28,63 @@ let horStart = document.getElementById('horStart');
 let selectedImageView = "2D";
 let commandsExecuted = false;
 initGl(canvas3d);
-let canvasDragStart = null;
-canvas3d.addEventListener("mousedown", (e) => {if(e.buttons == 1 && selectedImageView == "3D") canvasDragStart = {x: e.clientX, y: e.clientY};});
-canvas3d.addEventListener("mousemove", (event)=>{
-    if(canvasDragStart){
-        let xDel = canvasDragStart.x - event.clientX;
-        let yDel = canvasDragStart.y - event.clientY;
-        let curCommand = commandsQueue.find(c => c.id == activeCommand);
-        if(curCommand && glBuffers[curCommand.id]){
-            drawScene(glBuffers[curCommand.id].image, glBuffers[curCommand.id].path, {x:xDel, y: yDel, z: 0}, {imWidth: curCommand.imageCache.cols, imHeight: curCommand.imageCache.rows, widthHeight: +engraveWH.value, widthSelected: widthSelector.checked, depth: +engraveDepth.value});
-        }
-        canvasDragStart = {x: event.clientX, y: event.clientY};
+initImageOps();
+canvas3d.addEventListener("webglcontextlost", (e) => {e.preventDefault();});
+canvas3d.addEventListener("webglcontextrestored", (e) => {   //all gpu data is gone and has to be calculated again
+    initGl(canvas3d);
+    initImageOps();
+    for(const command of commandsQueue){
+        delete command.imageCache;
+        delete command.imageSliced;
+        delete command._pathBuffers;
+        delete command._meshBuffers;
+        command._changed = true;
     }
+    executeCommands();
 });
-canvas3d.addEventListener("mouseup", (e) => {canvasDragStart = null;});
-canvas3d.addEventListener("mouseleave", (e) => {canvasDragStart = null;});
+// Left mouse button or one finger: rotate, right mouse button or two fingers: move the camera center, pinch: zoom
+let canvasPointers = new Map();     // last position of all pressed pointers
+canvas3d.addEventListener("contextmenu", (e) => {e.preventDefault();});
+canvas3d.addEventListener("pointerdown", (e) => {
+    if(selectedImageView != "3D") return;
+    canvas3d.setPointerCapture(e.pointerId);
+    canvasPointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
+});
+canvas3d.addEventListener("pointermove", (e) => {
+    let last = canvasPointers.get(e.pointerId);
+    if(!last) return;
+    let cur = {x: e.clientX, y: e.clientY};
+    canvasPointers.set(e.pointerId, cur);
+    let delta = {x: 0, y: 0, z: 0};
+    if(canvasPointers.size == 2){
+        // each finger moves the middle between both by half of its movement
+        delta.panX = (last.x - cur.x) / 2;
+        delta.panY = (last.y - cur.y) / 2;
+        let other = [...canvasPointers].find(p => p[0] != e.pointerId)[1];
+        let lastDist = Math.hypot(last.x - other.x, last.y - other.y), curDist = Math.hypot(cur.x - other.x, cur.y - other.y);
+        if(lastDist > 0 && curDist > 0) delta.z = (lastDist / curDist - 1) * 1e3;   // see drawScene for the zoom factor
+    }
+    else if(canvasPointers.size > 2) return;
+    else if(e.buttons & 2){
+        delta.panX = last.x - cur.x;
+        delta.panY = last.y - cur.y;
+    }
+    else if(e.buttons & 1){
+        delta.x = last.x - cur.x;
+        delta.y = last.y - cur.y;
+    }
+    else return;
+    let curCommand = commandsQueue.find(c => c.id == activeCommand);
+    if(curCommand && curCommand.imageCache)
+        draw3dView(curCommand, delta);
+});
+for(const type of ["pointerup", "pointercancel", "lostpointercapture"])
+    canvas3d.addEventListener(type, (e) => {canvasPointers.delete(e.pointerId);});
 canvas3d.addEventListener("wheel", (e) => {
     e.preventDefault();
     let curCommand = commandsQueue.find(c => c.id == activeCommand);
-    if(curCommand){
-        drawScene(glBuffers[curCommand.id].image, glBuffers[curCommand.id].path, {x:0, y: 0, z: e.deltaY}, {imWidth: curCommand.imageCache.cols, imHeight: curCommand.imageCache.rows, widthHeight: +engraveWH.value, widthSelected: widthSelector.checked, depth: +engraveDepth.value});
-    }
+    if(curCommand && curCommand.imageCache)
+        draw3dView(curCommand, {x: 0, y: 0, z: e.deltaY});
 });
 updateCommandView();
 outputCanvas.addEventListener('dragover', (e) => {
@@ -84,7 +116,7 @@ heightSelector.addEventListener("change", (e)=>{onEngraveSettingsChange();});
 
 function onEngraveSettingsChange(){
     for(command of commandsQueue){
-        if(command.type == 'cmdCreateGcode')
+        if(command.type == 'cmdCreateGcode' || command.type == 'cmdCreateContourGcode')
             command._changed = true;
     }
     updateImageCanvas();
@@ -103,9 +135,9 @@ function inputTextString(id) {
     return str;
 }
 
-function inputBoolString(id) {
-    let str = '<input type = "number" id= "' + id + '" name = "' + id + '>';
-    str += '<label for="' + id + '">' + id + '</label>';
+function inputBoolString(id, value) {
+    let str = '<input type = "checkbox" id = "' + id + '" name = "' + id + '"' + (value ? ' checked' : '') + '>';
+    str += '<label for="' + id + '">' + id + '</label><br>';
     return str;
 }
 
@@ -121,6 +153,16 @@ function inputCombo(id, elements, selected){
     return str;
 }
 
+// settings which have no effect for the current type
+function isHiddenSetting(command, key) {
+    if (command.type != "cmdCreateContourGcode") return false;
+    let type = command.contourType.selected;
+    if (key == "space") return type != "Engrave Stamp";
+    if (key == "clearing") return type == "Pocket";
+    if (key == "clearTool" || key == "clearOverlap") return type != "Pocket" && !command.clearing;
+    return false;
+}
+
 function updateInspector() {
     let curCommand = commandsQueue.find(c => c.id == activeCommand);
     inspectorDiv.innerHTML = ''; //reset inner html
@@ -134,8 +176,10 @@ function updateInspector() {
     keys = keys.filter((v, i, a) => { return !reservedCommandFields.includes(v); });    //all keys are editable except type error and id
     for (k of keys) {
         if(k[0] == '_') continue;
+        if(isHiddenSetting(curCommand, k)) continue;
         switch (typeof curCommand[k]) {
             case "boolean":
+                inspectorDiv.innerHTML += inputBoolString(k, curCommand[k]);
                 break;
             case "number":
                 let step = "1";
@@ -145,6 +189,8 @@ function updateInspector() {
             case "string":
                 if (k == "tool")
                     inspectorDiv.innerHTML += getToolSelector("Select tool", curCommand[k]);
+                if (k == "clearTool")
+                    inspectorDiv.innerHTML += getToolSelector("Select clear tool", curCommand[k], k);
                 break;
             case "object":
                 if(curCommand[k].selectable){
@@ -155,34 +201,35 @@ function updateInspector() {
                 console.log("Unmappable key type: " + (typeof curCommand[k]) + ". Can not edit");
         }
     }
-    if(curCommand.type == "cmdCreateGcode"){    //adding the safe gcode button
+    if(curCommand.type == "cmdCreateGcode" || curCommand.type == "cmdCreateContourGcode"){    //adding the safe gcode button
         inspectorDiv.innerHTML += '<hr class = "dashed"><p>Downlaod:</p><input type = "text" id = "filename" value = "filename.gcode"><button tpye = "button" id = "downloadGcodeButton">Download GCode</button>';
-        let b = document.getElementById("downloadGcodeButton");
-        b.addEventListener('click', (e) => {
+        if(curCommand._points3d)
+            inspectorDiv.innerHTML += '<p>Path points: ' + curCommand._points3d.length + ' (' + curCommand._pointCount + ' before optimization)</p>';
+        if(curCommand._toolSections && curCommand._toolSections.length > 1)
+            inspectorDiv.innerHTML += '<p>One file per tool change, run them in this order:<br>' + curCommand._toolSections.map((s, i) => (i + 1) + '. ' + s.tool.name).join('<br>') + '</p>';
+        if(curCommand._svg)
+            inspectorDiv.innerHTML += '<br><button type = "button" id = "downloadSvgButton">Download SVG</button>';
+        document.getElementById("downloadGcodeButton").addEventListener('click', (e) => {
             let c = commandsQueue.find(c => c.id == activeCommand);
-            let curCache = c.imageCache;
-            let width = 0, height = 0;
-            if(widthSelector.checked){
-                let ratio = curCache.rows / curCache.cols;
-                width = +engraveWH.value;
-                height = width * ratio;
-            }
-            else{
-                let ratio = curCache.cols / curCache.rows;
-                height = +engraveWH.value;
-                width = height * ratio;
-            }
-            let gcode = getGcodeString(standardHeader, c._points3d, +feedRate.value, +safeHeight.value, width, height, vertStart.value, horStart.value);
+            if(!c._points3d || !c._points3d.length) return;
+            let {width, height} = getWorkSize(c.imageCache);
+            let toGcode = points => getGcodeString(standardHeader, points, +feedRate.value, +safeHeight.value, width, height, vertStart.value, horStart.value);
             let filename = document.getElementById('filename').value;
-
-            var el = document.createElement('a');
-            el.setAttribute('href', 'data:text/plain;charset=utf-8,' + encodeURIComponent(gcode));
-            el.setAttribute('download', filename);
-
-            el.style.display = 'none';
-            document.body.appendChild(el);
-            el.click();
-            document.body.removeChild(el);
+            let sections = c._toolSections || [];
+            if(sections.length < 2)
+                downloadText(filename, toGcode(c._points3d));
+            else{
+                let base = filename.replace(/\.[^.]*$/, ''), extension = filename.substring(base.length);
+                sections.forEach((s, i) => {
+                    let name = base + '_' + String(i + 1).padStart(String(sections.length).length, '0') + '_' + s.tool.name + extension;
+                    setTimeout(() => downloadText(name, toGcode(s.points)), i * 200);   //browsers drop downloads started at the same time
+                });
+            }
+        });
+        let svgButton = document.getElementById("downloadSvgButton");
+        if(svgButton) svgButton.addEventListener('click', (e) => {
+            let c = commandsQueue.find(c => c.id == activeCommand);
+            if(c._svg) downloadText(document.getElementById('filename').value.replace(/\.[^.]*$/, '') + '.svg', c._svg);
         });
     }
     for (k of keys) {
@@ -199,7 +246,7 @@ function updateInspector() {
         else if(curElement){
             curElement.addEventListener('change', (e) => {
                 let comm = commandsQueue.findIndex(e => e.id == curCommand.id);
-                commandsQueue[comm][e.target.id] = (curCommand[e.target.id].constructor)(e.target.value);
+                commandsQueue[comm][e.target.id] = e.target.type == 'checkbox' ? e.target.checked : (curCommand[e.target.id].constructor)(e.target.value);
                 commandsQueue[comm]['_changed'] = true;
                 executeCommands();
             });
@@ -207,10 +254,24 @@ function updateInspector() {
     }
 }
 
+function downloadText(filename, text){
+    let url = URL.createObjectURL(new Blob([text], {type: 'text/plain'}));
+    let el = document.createElement('a');
+    el.href = url;
+    el.download = filename;
+    el.style.display = 'none';
+    document.body.appendChild(el);
+    el.click();
+    document.body.removeChild(el);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
 function deleteCommand(commandId) {
     if(commandsExecuted) return;
     let delIndex = commandsQueue.findIndex(e => e.id == commandId);
+    clearResults(commandsQueue[delIndex]);
     commandsQueue = commandsQueue.filter((v, i, arr) => { return v.id != commandId; });
+    deleteUnusedImages(commandsQueue.flatMap(c => [c.imageCache, c.imageSliced]));
     activeCommand = commandsQueue.length;
     if(delIndex == commandsQueue.length){   //last element was deleted
         updateImageCanvas();
@@ -222,47 +283,23 @@ function deleteCommand(commandId) {
     }
 }
 
-function get2dHeight(im) {
-    let ret = [];
-    for (let i = 0; i < im.rows; ++i) {
-        let row = []
-        for (let j = 0; j < im.cols; ++j) {
-            row.push((im.ucharAt(i, j * im.channels()) / 255 - 1.01) * engraveDepth.value);     //always parses the first channel -> either red or grey channel
-        }
-        ret.push(row);
-    }
-    return ret;
+function draw3dView(command, mouseDelta){
+    drawScene(command.imageCache, command._pathBuffers, command._meshBuffers, mouseDelta, {widthHeight: +engraveWH.value, widthSelected: widthSelector.checked, depth: +engraveDepth.value});
 }
 
-async function updateImageCanvas() {
+function updateImageCanvas() {
     let curCommand = commandsQueue.find(c => c.id == activeCommand);
     if (!curCommand) curCommand = commandsQueue[commandsQueue.length - 1];
-    if (curCommand.imageCache && !curCommand.imageCache.empty()) {
+    if (curCommand.imageCache) {
         if (selectedImageView == "3D") {
             outputCanvas.style.display = "none";
             plotlyDiv.style.display = "block";
-            if(!glBuffers[curCommand.id]){
-                //console.time('Gl buffer creation');
-                glBuffers[curCommand.id] = {};
-                glBuffers[curCommand.id].image = await getGlBuffersImage(curCommand.imageCache);
-                //console.timeEnd('Gl buffer creation');
-                if(curCommand._points3d){
-                    //console.time('Gl path buffer creation');
-                    glBuffers[curCommand.id].path = await getGlBuffersPath(curCommand._points3d);
-                    //console.timeEnd('Gl path buffer creation');
-                }
-            }
-            //console.time('rendering');
-            drawScene(glBuffers[curCommand.id].image, glBuffers[curCommand.id].path, {x:0, y: 0, z: 0}, {imWidth: curCommand.imageCache.cols, imHeight: curCommand.imageCache.rows, widthHeight: +engraveWH.value, widthSelected: widthSelector.checked, depth: +engraveDepth.value});
-            //console.timeEnd('rendering');
+            draw3dView(curCommand, {x: 0, y: 0, z: 0});
         }
         else if (selectedImageView == "2D") {
             plotlyDiv.style.display = "none";
             outputCanvas.style.display = "inline";
-            if(curCommand.imageSliced)
-                cv.imshow(outputCanvas, curCommand.imageSliced);
-            else
-                cv.imshow(outputCanvas, curCommand.imageCache);
+            showImage(outputCanvas, curCommand.imageSliced || curCommand.imageCache);
         }
         else {
             console.log('Unknown image view type: ' + selectedImageView);
@@ -270,279 +307,195 @@ async function updateImageCanvas() {
     }
 }
 
-var workerCode = function (){
-//self.importScripts('https://raw.githubusercontent.com/haoking/opencvjs/master/opencv.js');
-let model;   //caching variable for the neural net model
-async function importLocalScripts(baseUrl){
-    scripts = [baseUrl + "Paths.js", baseUrl + "opencv.js", baseUrl + "tf.min.js", baseUrl + 'tfCustom.js'];
-    for(script of scripts)
-        importScripts(script);
-    model = await tf.loadLayersModel('https://raw.githubusercontent.com/Lachei/DenseDepthJSModel/main/model.json');
-}
-function copyArrayBuffer(buffer, byteLength){
-    let dst = new ArrayBuffer(byteLength);
-    new Uint8Array(dst).set(new Uint8Array(buffer, 0, byteLength));
-    return dst;
-}
-function executeCommands(commands, imageLoaded, imageInfo, imageData) {
-    let commandsQueue = [...commands];  //getting a copy
-    let success = true;
-    let curCache = new cv.Mat(imageInfo.rows, imageInfo.cols, imageInfo.type);
-    curCache.data.set(imageData);
-    let i = imageInfo.startInd;
-    for (;i < commandsQueue.length;) {
-        command = commandsQueue[i];
-        command.done = false;
-        command.processing = false;
-        main.updateCommand(i, command);
-        ++i;
+// The neural net for the depth estimation (Depth Anything V2 Small, Apache 2.0) is only loaded when it is used for the first
+// time. It runs on the graphics card with WebGPU if the browser supports it and on the processor otherwise
+const DEPTH_LIBRARY = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.4.0';
+const DEPTH_MODEL = 'onnx-community/depth-anything-v2-small';
+const DEPTH_MODEL_REVISION = '4472b7362082ad9968fee890ca0f1e5aca36b93d';
+const MAX_DEPTH_IMAGE_SIZE = 2048;  // the result does not contain more details for larger images
+let depthEstimator = null;          // promise of a function calculating the depth
+async function createDepthEstimator(useWebGpu){
+    const {pipeline, RawImage} = await import(DEPTH_LIBRARY);
+    let settings = {device: 'wasm', dtype: 'q8'}, inputSize = 518;
+    if(useWebGpu){
+        let adapter = null;
+        if(navigator.gpu) adapter = await navigator.gpu.requestAdapter() || await navigator.gpu.requestAdapter();    // the first try can fail
+        if(!adapter) throw new Error("WebGPU is not available.");
+        settings = {device: 'webgpu', dtype: adapter.features.has('shader-f16') ? 'fp16' : 'fp32'};
+        inputSize = 1036;   // finer details, too slow for the processor
     }
-    i = imageInfo.startInd;
-    main.updateCommandView();
-    for (;i<commandsQueue.length;) {
-        command = commandsQueue[i];
-        try {
-            //if(i++ < activeCommand) continue;
-            command.processing = true;
-            main.updateCommand(i, command);
-            main.updateCommandView();
-            switch (command.type) {
-                case "cmdIdentity":
-                    if (imageLoaded){
-                        command.imageCache = curCache;
-                    }
-                    //curCache = command.imageCache;
-                    break;
-                case "cmdResize":
-                    command.imageCache = new cv.Mat();
-                    let size = new cv.Size(curCache.cols * command.scaleFactor, curCache.rows * command.scaleFactor);
-                    let interpolation = cv.INTER_AREA;
-                    if(command.scaleFactor > 1) interpolation = cv.INTER_LINEAR;
-                    cv.resize(curCache, command.imageCache, size, 0, 0, interpolation);
-                    curCache = command.imageCache;
-                    break;
-                case "cmdConvertToGrey":
-                    command.imageCache = new cv.Mat();
-                    if(!model || command.conversionType.selected == "2Gray")
-                        cv.cvtColor(curCache, command.imageCache, cv.COLOR_RGBA2GRAY);
-                    else{
-                        const mat3 = new cv.Mat(curCache.rows, curCache.rows, cv.CV_8UC3);
-                        cv.cvtColor(curCache, mat3, cv.COLOR_RGBA2RGB);
-                        tf.engine().startScope();
-                        let tfImage = tf.tensor(mat3.data, [mat3.rows, mat3.cols, 3]);
-                        //padding to guarantee downsampling and upsampling are working
-                        let alignment = 32;
-                        let align = (n)=>{return Math.ceil(n / alignment) * alignment;};
-                        tfImage = tfImage.cast("float32").pad([[0, align(curCache.rows) - curCache.rows], [0, align(curCache.cols) - curCache.cols], [0, 0]]).div(255);
-                        let newShape = [1, ...tfImage.shape];
-                        tfImage = tfImage.reshape(newShape);
-                        let prediction = model.predict(tfImage);
-                        prediction = prediction.sub(prediction.min().dataSync()[0]);
-                        prediction = prediction.div(prediction.max().dataSync()[0] / 255);
-                        command.imageCache = new cv.Mat(prediction.shape[1], prediction.shape[2], cv.CV_8U);
-                        command.imageCache.data.set(prediction.dataSync());
-                        tf.engine().endScope();
-                    }
-                    curCache = command.imageCache;
-                    break;
-                case "cmdSmoothImage":
-                    command.imageCache = new cv.Mat();
-                    let kSize = new cv.Size(command.kernelSize * 2 + 1, command.kernelSize * 2 + 1);
-                    cv.GaussianBlur(curCache, command.imageCache, kSize, 0, 0, cv.BORDER_DEFAULT);
-                    curCache = command.imageCache;
-                    break;
-                case "cmdNormalizeImage":
-                    command.imageCache = new cv.Mat();
-                    cv.normalize(curCache, command.imageCache, 255, 0, cv.NORM_MINMAX);
-                    curCache = command.imageCache;
-                    break;
-                case "cmdInvertImage":
-                    command.imageCache = new cv.Mat();
-                    cv.bitwise_not(curCache, command.imageCache);
-                    curCache = command.imageCache;
-                    break;
-                case "cmdColorTransformImage":
-                    command.imageCache = new cv.Mat();
-                    curCache.convertTo(command.imageCache, cv.CV_32F);
-                    let conv = new cv.Mat(curCache.rows, curCache.cols, cv.CV_32F, new cv.Scalar(255, 255, 255, 255));
-                    cv.divide(command.imageCache, conv, command.imageCache);
-                    let t = new cv.Mat(curCache.rows, curCache.cols, cv.CV_32F, new cv.Scalar(command.contrast));
-                    cv.multiply(command.imageCache, t, command.imageCache);
-                    t.delete();
-                    t = new cv.Mat(curCache.rows, curCache.cols, cv.CV_32F, new cv.Scalar(command.brightness));
-                    cv.add(command.imageCache, t, command.imageCache);
-                    t.delete();
-                    cv.pow(command.imageCache, command.gammaCorrection, command.imageCache);
-                    cv.multiply(command.imageCache, conv, command.imageCache);
-                    conv.delete();
-                    curCache = new cv.Mat();
-                    command.imageCache.convertTo(curCache, cv.CV_8U);
-                    command.imageCache = curCache;
-                    break;
-                case "cmdHistEqualizationImage":
-                    command.imageCache = new cv.Mat();
-                    cv.equalizeHist(curCache, command.imageCache);
-                    curCache = command.imageCache;
-                case "cmdCreateLinearPath":
-                    break;
-                case "cmdCreateCircularPath":
-                    break;
-                case "cmdCreateContourPath":
-                    break;
-                case "cmdCreateGcode":
-                    let width = 0, height = 0;
-                    if(imageInfo.widthChecked){
-                        let ratio = curCache.rows / curCache.cols;
-                        width = +imageInfo.engraveWH;
-                        height = width * ratio;
-                    }
-                    else{
-                        let ratio = curCache.cols / curCache.rows;
-                        height = +imageInfo.engraveWH;
-                        width = height * ratio;
-                    }
-                    console.time('Path creation');
-                    switch(command.pathType.selected){
-                        case "Linear":
-                            command._points3d = createLinearPaths(command, width, height, +imageInfo.engraveDepth, curCache, imageInfo.tools);
-                            break;
-                        case "Circular":
-                            command._points3d = createCircularPath(command, width, height, +imageInfo.engraveDepth, curCache, imageInfo.tools);
-                            break;
-                        case "Contour":
-                            command._points3d = createContourPath(command, width, height, +imageInfo.engraveDepth, curCache, imageInfo.tools);
-                            break;
-                        default:
-                            throw new Error("Unkown path type " + command.pathType.selected);
-                    }
-                    console.timeEnd('Path creation');
-                    command.imageCache = curCache;  //getting a clone of the current image cache. Possibly add 2d path to a copy of the image to have also a 2d preview
-                    command.imageSliced = curCache.clone();
-                    if(command._points3d){
-                        let cols = command.imageSliced.cols, rows = command.imageSliced.rows;
-                        for(let i = 0; i < command._points3d.length - 1; ++i){
-                            if(command._points3d[i].z > 0 || command._points3d[i + 1] > 0) continue;    //ignoring travel paths
-                            let p1 = new cv.Point(command._points3d[i].x, command._points3d[i].y);
-                            let p2 = new cv.Point(command._points3d[i + 1].x, command._points3d[i + 1].y);
-                            p1.x = p1.x / width * (cols - 1) + .5;
-                            p1.y = p1.y / height * (rows - 1) + .5;
-                            p2.x = p2.x / width * (cols - 1) + .5;
-                            p2.y = p2.y / height * (rows - 1) + .5;
-                            cv.line(command.imageSliced, p1, p2, [255,0,255, 255], 1, cv.LINE_AA);
-                        }
-                    }
-                    break;
-                default:
-                    console.log("Unkown command: " + command);
-                    break;
-            }
-            command.error = "";
-        }
-        catch (e) {
-            console.log(e);
-            if (e instanceof TypeError)
-                command.error = "Previous command does not provide an image." + e.message;
-            else
-                command.error = cv.exceptionFromPtr(e).msg;
-            console.log(command.error);
-            success = false;
-        }
-        command.done = true;
-        command.processing = false;
-        command._changed = false;
-        let imaInfo = {};
-        if(command.imageCache)
-            imaInfo = {rows: command.imageCache.rows, cols: command.imageCache.cols, type: command.imageCache.type()};
-        let sl = new cv.Mat();
-        if(command.imageSliced){
-            imaInfo.sliceImage = true;
-            sl.delete();
-            sl = command.imageSliced
-        }
-        main.updateCommand(i, command);
-        if(command.imageCache)
-            main.setImageCache(i, imaInfo, command.imageCache.data, sl.data);
-        main.updateCommandView();
-        main.updateImageCanvas();
-        ++i;
+    const estimator = await pipeline('depth-estimation', DEPTH_MODEL, {revision: DEPTH_MODEL_REVISION, ...settings});
+    return async (pixels, cols, rows) => {
+        // same aspect ratio as the image, but always the same pixel count to limit the needed memory
+        const stretch = Math.sqrt(cols / rows);
+        estimator.processor.image_processor.size = {width: Math.round(inputSize * stretch), height: Math.round(inputSize / stretch)};
+        return (await estimator(new RawImage(pixels, cols, rows, 4).rgb())).depth;
+    };
+}
+
+async function estimateDepth(image){
+    const scale = MAX_DEPTH_IMAGE_SIZE / Math.max(image.cols, image.rows);
+    if(scale < 1) image = resizeImage(image, scale);
+    const pixels = new Uint8ClampedArray(await readImage(image, false));
+    const run = async useWebGpu => {
+        if(!depthEstimator) depthEstimator = createDepthEstimator(useWebGpu);
+        return (await depthEstimator)(pixels, image.cols, image.rows);
+    };
+    let depth;
+    try{
+        depth = await run(true).catch(e => {
+            console.log("Calculating the depth on the processor: " + e.message);
+            depthEstimator = null;
+            return run(false);
+        });
     }
-    main.updateImageCanvas();
-    main.updateInspector();
-    main.workerFinished();
-}
-}
-
-function updateCommand(i, command){
-    //we have to keep image caches
-    prevCommand = commandsQueue[i];
-    commandsQueue[i] = command;
-    commandsQueue[i].imageCache = prevCommand.imageCache;
-    if(prevCommand.imageSliced)
-        commandsQueue[i].imageSliced = prevCommand.imageSliced;
+    catch(e){
+        depthEstimator = null;  //trying again the next time
+        throw new Error("The depth could not be estimated, the first use needs an internet connection. " + e.message);
+    }
+    return greyImageFromBytes(depth.width, depth.height, new Uint8Array(depth.data));
 }
 
-async function setImageCache(index, imageInfo, data, sliceData){
-    if(commandsQueue[index].imageCache) commandsQueue[index].imageCache.delete();
-    //commandsQueue[index].imageCache = new cv.matFromArray(imageInfo.rows, imageInfo.cols, imageInfo.type, data);
-    commandsQueue[index].imageCache = new cv.Mat(imageInfo.rows, imageInfo.cols, imageInfo.type);
-    commandsQueue[index].imageCache.data.set(data);
-    if(glBuffers[commandsQueue[index].id]){
-        glBuffers[commandsQueue[index].id].image = await getGlBuffersImage(commandsQueue[index].imageCache);
-        if(commandsQueue[index]._points3d){
-            glBuffers[commandsQueue[index].id].path = await getGlBuffersPath(commandsQueue[index]._points3d);
+function getWorkSize(image){
+    let ratio = image.rows / image.cols;
+    if(widthSelector.checked)
+        return {width: +engraveWH.value, height: +engraveWH.value * ratio};
+    return {width: +engraveWH.value / ratio, height: +engraveWH.value};
+}
+
+// calculates the results of a single command and stores them in the command. Returns the image for the next command
+async function executeCommand(command, image){
+    if(command.type == "cmdInputImage"){
+        if(imageLoaded){    //all other commands work on grey images
+            const input = imageFromHtmlImage(imageLoad);
+            command.imageCache = command.conversionType.selected == "2Gray" ? convertToGrey(input) : await estimateDepth(input);
         }
+        return command.imageCache;
     }
-    if(imageInfo.sliceImage){
-        if(commandsQueue[index].imageSliced.delete) 
-            commandsQueue[index].imageSliced.delete();
-        commandsQueue[index].imageSliced = new cv.Mat(imageInfo.rows, imageInfo.cols, imageInfo.type);
-        commandsQueue[index].imageSliced.data.set(sliceData);
-    }
-}
-
-function workerFinished(){
-    commandsExecuted = false;
-}
-
-var theWorker = BuildBridgedWorker(workerCode, ["importLocalScripts", "executeCommands"], ["updateCommandView", "updateImageCanvas", "updateInspector", "updateCommand", "workerFinished", "setImageCache"], [updateCommandView, updateImageCanvas, updateInspector, updateCommand, workerFinished, setImageCache]);
-let baseUri = window.location.href;
-baseUri = baseUri.substring(0, baseUri.lastIndexOf("/") + 1);
-theWorker.importLocalScripts(baseUri);
-
-function copyArrayBuffer(buffer){
-    let dst = new ArrayBuffer(buffer.byteLength);
-    new Uint8Array(dst).set(new Uint8Array(buffer));
-    return dst;
-}
-
-function executeCommands(){
-    let startInd = 0;
-    for(command of commandsQueue){
-        if(command._changed)
+    if(!image) throw new Error("Previous command does not provide an image.");
+    switch (command.type) {
+        case "cmdResize":
+            command.imageCache = resizeImage(image, command.scaleFactor);
             break;
-        ++startInd;
+        case "cmdSmoothImage":
+            command.imageCache = gaussianBlur(image, command.kernelSize * 2 + 1);
+            break;
+        case "cmdNormalizeImage":
+            command.imageCache = normalizeImage(image);
+            break;
+        case "cmdInvertImage":
+            command.imageCache = invertImage(image);
+            break;
+        case "cmdColorTransformImage":
+            command.imageCache = colorTransform(image, command.contrast, command.brightness, command.gammaCorrection);
+            break;
+        case "cmdHistEqualizationImage":
+            command.imageCache = equalizeHistogram(image);
+            break;
+        case "cmdCreateGcode":
+            const {width, height} = getWorkSize(image);
+            const createPath = {"Linear": createLinearPaths, "Circular": createCircularPath, "Contour": createContourPath}[command.pathType.selected];
+            if(!createPath) throw new Error("Unkown path type " + command.pathType.selected);
+            console.time('Path creation');
+            try{
+                command._points3d = await createPath(command, width, height, +engraveDepth.value, image, tools);
+            }
+            finally{
+                console.timeEnd('Path creation');
+            }
+            command._pointCount = command._points3d.length;
+            command._points3d = optimizePath(command._points3d, command.tolerance);
+            command._pathBuffers = getGlBuffersPath(command._points3d);
+            command.imageCache = image;     //the image is shared with the previous command
+            command.imageSliced = drawPathOnImage(image, command._pathBuffers, width, height);
+            break;
+        case "cmdCreateContourGcode":
+            await createContourGcode(command, image);
+            break;
+        default:
+            console.log("Unkown command: " + command.type);
+            break;
     }
-    if(commandsExecuted || startInd == commandsQueue.length)
-        return;
+    return command.imageCache || image;
+}
+
+async function createContourGcode(command, image){
+    const isStamp = command.contourType.selected == "Engrave Stamp";
+    const reduced = reduceLevels(image, command.levelCount, isStamp);
+    const {width, height} = getWorkSize(image);
+    const grey = await readGreyImage(image);
+    const result = await createContourPaths(command, width, height, +engraveDepth.value, grey, image.cols, image.rows, tools);
+    command._pointCount = result.sections.reduce((n, s) => n + s.points.length, 0);
+    for(const section of result.sections) section.points = optimizePath(section.points, command.tolerance);
+    command._toolSections = result.sections;
+    command._points3d = result.sections.flatMap(s => s.points);
+    command._svg = getSvgString(result.outlines, width, height);
+    command._meshBuffers = getGlBuffersMesh(result.mesh);
+    command._pathBuffers = getGlBuffersPath(command._points3d);
+    command.imageCache = reduced;
+    command.imageSliced = drawPathOnImage(reduced, command._pathBuffers, width, height, true);
+}
+
+function clearResults(command){
+    if(command._meshBuffers) gl.deleteBuffer(command._meshBuffers.position);
+    delete command._meshBuffers;
+    delete command._toolSections;
+    delete command._svg;
+    if(command._pathBuffers) gl.deleteBuffer(command._pathBuffers.position);
+    delete command.imageCache;      //the images are deleted by deleteUnusedImages as they can be shared
+    delete command.imageSliced;
+    delete command._pathBuffers;
+    delete command._points3d;
+    delete command._pointCount;
+}
+
+// executes all commands starting from the first changed one
+async function executeCommands(){
+    if(commandsExecuted || !gpu) return;
     commandsExecuted = true;
-    let m = new cv.Mat();
-    let imageInfo = {rows: 0, cols: 0, type: cv.CV_8U};
-    if(commandsQueue.length != 1 && startInd < commandsQueue.length && startInd > 0){
-       commandsQueue[Math.max(startInd - 1, 0)].imageCache.copyTo(m);
+    try{
+        let start;  //settings can be changed during the calculation, thus repeating until nothing changed anymore
+        while((start = commandsQueue.findIndex(c => c._changed)) >= 0){
+            let image = null;
+            for(let i = 0; i < start; ++i)
+                image = commandsQueue[i].imageCache || image;
+            for(let i = start; i < commandsQueue.length; ++i){
+                commandsQueue[i].done = false;
+                commandsQueue[i].processing = false;
+                commandsQueue[i]._changed = true;
+            }
+            for(let i = start; i < commandsQueue.length; ++i){
+                if(commandsQueue.findIndex(c => c._changed) < i) break; //an earlier command was changed
+                let command = commandsQueue[i];
+                command._changed = false;
+                command.processing = true;
+                updateCommandView();
+                clearResults(command);
+                try{
+                    image = await executeCommand(command, image);
+                    command.error = "";
+                }
+                catch(e){
+                    console.log(e);
+                    command.error = e.message;
+                }
+                command.done = true;
+                command.processing = false;
+                deleteUnusedImages(commandsQueue.flatMap(c => [c.imageCache, c.imageSliced]));
+                updateCommandView();
+                updateImageCanvas();
+                if(!gl.isContextLost()) await gpuFinished();
+            }
+        }
     }
-    else if(imageLoaded){
-        m = cv.imread(imageLoad); 
+    catch(e){   //lost context, the commands are executed again when it is restored
+        console.log(e);
     }
-    imageInfo.rows = m.rows;
-    imageInfo.cols = m.cols;
-    imageInfo.type = m.type();
-    imageInfo.widthChecked = widthSelector.checked;
-    imageInfo.engraveWH = engraveWH.value;
-    imageInfo.engraveDepth = engraveDepth.value;
-    imageInfo.tools = tools;
-    imageInfo.startInd = startInd;
-    theWorker.executeCommands(commandsQueue, imageLoaded, imageInfo, m.data);
-    m.delete();
+    finally{
+        commandsExecuted = false;
+    }
+    updateInspector();
+    if(gpu && !gl.isContextLost() && commandsQueue.some(c => c._changed)) executeCommands();
 }
 
 function getCommandDiv(command) {
@@ -552,12 +505,10 @@ function getCommandDiv(command) {
     if (command.id == activeCommand)
         additionalClasses += " cmdSelected"
     switch (command.type) {
-        case "cmdIdentity":
-            return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement cmdIdentity ' + additionalClasses + '">Identity</div>';
+        case "cmdInputImage":
+            return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement cmdInputImage ' + additionalClasses + '">Input Image</div>';
         case "cmdResize":
             return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">Resize</div>';
-        case "cmdConvertToGrey":
-            return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">cvt2Gray</div>';
         case "cmdSmoothImage":
             return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">Smooth</div>';
         case "cmdNormalizeImage":
@@ -576,6 +527,8 @@ function getCommandDiv(command) {
             return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">ContPath</div>';
         case "cmdCreateGcode":
             return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">Gcode</div>';
+        case "cmdCreateContourGcode":
+            return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">ContGcode</div>';
         default:
             console.log("Unkown command: " + command);
             break;
@@ -606,7 +559,7 @@ function updateCommandView() {
         curElem.onclick = () => { activeCommand = command.id; updateImageCanvas(); updateCommandView(); updateInspector(); };
         curElem.addEventListener('contextmenu', (e) => {
             e.preventDefault();
-            if (command.id != 0) //the identity transform cannot be delted
+            if (command.id != 0) //the input image cannot be deleted
                 deleteCommand(command.id);
         });
     }
@@ -622,9 +575,6 @@ function addCommand(type) {
     obj.error = "";
     obj._changed = true;
     switch(type){
-        case "cmdConvertToGrey":
-            obj.conversionType = new Selectable(["2Gray", "NN Depth"]);
-            break;
         case "cmdSmoothImage":
             obj.kernelSize = 4;
             break;
@@ -648,6 +598,18 @@ function addCommand(type) {
             obj.curveResolution = 100;
             obj.overlap = 80;
             obj.stepdown = +engraveDepth.value;
+            obj.tolerance = .01;
+            break;
+        case "cmdCreateContourGcode":
+            obj.contourType = new Selectable(["Pocket", "Engrave", "Engrave Stamp"]);
+            obj.levelCount = 2;
+            obj.tool = "Endmill_4mm";
+            obj.clearing = true;
+            obj.clearTool = "Endmill_4mm";
+            obj.clearOverlap = 80;
+            obj.stepdown = +engraveDepth.value;
+            obj.space = .2;
+            obj.tolerance = .01;
             break;
     }
 

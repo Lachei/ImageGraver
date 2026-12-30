@@ -58,15 +58,15 @@ function updateToolsDiv(){
     }
 }
 
-function getToolSelector(label, selected){
-    let returnString = '<select name = "tool" id = "tool">';
+function getToolSelector(label, selected, id = "tool"){
+    let returnString = '<select name = "' + id + '" id = "' + id + '">';
     for(const tool of tools){
         let selectedString = '';
         if(tool.name == selected) selectedString = ' selected="selected" ';
         returnString += '<option value = "' + tool.name + '"' + selectedString + '>' + tool.name + '</option>';
     }
     returnString += '</select>';
-    returnString += '<label for="tool">' + label + '</label><br>';
+    returnString += '<label for="' + id + '">' + label + '</label><br>';
     return returnString;
 }
 

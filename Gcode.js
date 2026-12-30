@@ -34,10 +34,13 @@ function getGcodeString(header, points, feedRate, safeHeight, width, height, ver
     //going to first point
     ret += "G0 X" + (points[0].x + offset.x).toFixed(2) + " Y" + (-points[0].y - offset.y).toFixed(2) + "\n";
     //adding all other points
-    for(point of points){
-        if(point.z > 0) ret += "G0 ", point.z = safeHeight;
-        else ret += "G1 ";
-        ret += "X" + (point.x + offset.x).toFixed(2) + " Y" + (-point.y - offset.y).toFixed(2) + " Z" + point.z.toFixed(2) + "\n";// + " F" + feedRate.toFixed(2) + "\n";
+    let lastPosition = "";
+    for(const point of points){
+        const isTravel = point.z > 0;
+        const position = "X" + (point.x + offset.x).toFixed(2) + " Y" + (-point.y - offset.y).toFixed(2) + " Z" + (isTravel ? safeHeight : point.z).toFixed(2) + "\n";
+        if(position == lastPosition) continue;  //no movement after rounding
+        ret += (isTravel ? "G0 " : "G1 ") + position;
+        lastPosition = position;
     }
     //adding final lift
     ret += "G0 Z" + safeHeight.toFixed(2) + "\n";

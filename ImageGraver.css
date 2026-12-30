@@ -103,8 +103,11 @@ table{
     background-color: greenyellow;
 }
 
-.cmdIdentity{
+.cmdInputImage{
     background-color: coral;
+    white-space: nowrap;
+    padding-right: 0;
+    width: 85px;
 }
 
 .lbl-toggle {
@@ -234,6 +237,11 @@ table{
 #mainCanvas {
     max-width: 100%;
     max-height: 100%;
+}
+
+/* touches are handled by the 3d view instead of scrolling the page */
+#canvas3d{
+    touch-action: none;
 }
 
 #imagePanel{

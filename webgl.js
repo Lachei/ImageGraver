@@ -2,11 +2,11 @@
 var gl;             //webgl context
 var programInfo;    //shader infos image rendering
 var programLineInfo;//shader infos for line rendering
+var programMeshInfo;//shader infos for mesh rendering
 var PMat;
 var pitch = 45, yaw = 45;   //pitch is rotatioon around x followed by yaw rotation around y
 var dist = 100;
-var lineIndices;
-var lineIndexLength;
+var viewCenter = [0, 0];   //point on the horizontal plane (x and z) around which the camera rotates
 
 function initGl(canvas){
     gl = canvas.getContext('webgl2') || canvas.getContext('experimental-webgl2');
@@ -17,10 +17,8 @@ function initGl(canvas){
     }
 
     const vsSource = `#version 300 es
-        in float aHight;
-
-        uniform uint uImWidth;
-        uniform uint uImHight;
+        precision highp sampler2D;
+        uniform sampler2D uImage;
         uniform float uWidth;
         uniform float uHight;
         uniform float uDepth;
@@ -37,8 +35,12 @@ function initGl(canvas){
         const vec3 topCol = vec3(.8,.8,1);
 
         void main(void){
-            float x = ((float(gl_VertexID % int(uImWidth)) - .5) / float(uImWidth - uint(1)) - .5) * uWidth;
-            float y = ((float(gl_VertexID / int(uImWidth)) - .5) / float(uImHight - uint(1)) - .5) * uHight;
+            // every instance is a triangle strip between two image rows
+            ivec2 pixel = ivec2(gl_VertexID / 2, gl_InstanceID + gl_VertexID % 2);
+            vec2 size = vec2(textureSize(uImage, 0));
+            float aHight = texelFetch(uImage, pixel, 0).r;
+            float x = ((float(pixel.x) - .5) / (size.x - 1.) - .5) * uWidth;
+            float y = ((float(pixel.y) - .5) / (size.y - 1.) - .5) * uHight;
             vec4 vertPos = vec4(x, aHight * uDepth - uDepth, y, 1);
             vPos = vertPos;
             vViewPos =  uVPos;
@@ -86,12 +88,8 @@ function initGl(canvas){
 
     programInfo = {
         program: shaderProgram,
-        attributeLocations:{
-            heights : gl.getAttribLocation(shaderProgram, 'aHight')
-        },
         uniformLocations:{
-            ImWidth: gl.getUniformLocation(shaderProgram, 'uImWidth'),
-            ImHeight: gl.getUniformLocation(shaderProgram, 'uImHight'),
+            Image: gl.getUniformLocation(shaderProgram, 'uImage'),
             Width: gl.getUniformLocation(shaderProgram, 'uWidth'),
             Height: gl.getUniformLocation(shaderProgram, 'uHight'),
             Depth: gl.getUniformLocation(shaderProgram, 'uDepth'),
@@ -116,16 +114,20 @@ function initGl(canvas){
     out float shade;
 
     const vec4 lineCol = vec4(.8,.7,0,1);
+    const vec4 lineColTravel = vec4(.1, .1, .1, 1);
     void main(void){
         vec4 p = aPos;
         p.w = 1.;
         p.x -= uWidth / 2.;
         p.z -= uHight / 2.;
-        p.y += .1;
+        p.y += .03;
         vPos = p;
         vViewPos =  uVPos;
         gl_Position = uPMat * uMVMat * vPos;
-        vCol = lineCol;
+	if (aPos.y > .0)
+		vCol = lineColTravel;
+	else
+        	vCol = lineCol;
         shade = .0;
     }
     `
@@ -144,37 +146,58 @@ function initGl(canvas){
             VPos: gl.getUniformLocation(lineProgram, 'uVPos')
         }
     }
-}
 
-function getGlBuffersImage(image){
-    if(!gl) return {};
-    // position buffer
-    let positionBuffer = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(image.data), gl.STATIC_DRAW);
+    const vsMesh = `#version 300 es
+    in vec4 aPos;
 
-    // index buffer
-    let indices = new Uint32Array((image.cols - 1) * (image.rows - 1) * 6);
-    let ip = 0;
-    for(let i = 0; i < image.cols - 1; ++i){
-        for(let j = 0; j < image.rows - 1; ++j){
-            indices[ip++] = j * image.cols + i;
-            indices[ip++] = (j + 1) * image.cols + i;
-            indices[ip++] = j * image.cols + i + 1;
-            indices[ip++] = (j + 1) * image.cols + i;
-            indices[ip++] = j * image.cols + i + 1;
-            indices[ip++] = (j + 1) * image.cols + i + 1;
+    uniform mat4 uMVMat;
+    uniform mat4 uPMat;
+    uniform float uWidth;
+    uniform float uHight;
+    uniform float uDepth;
+    uniform vec4 uVPos;
+
+    out vec4 vCol;
+    out vec4 vPos;
+    out vec4 vViewPos;
+    out float shade;
+
+    void main(void){
+        vPos = vec4(aPos.x - uWidth / 2., aPos.y, aPos.z - uHight / 2., 1);
+        vViewPos = uVPos;
+        gl_Position = uPMat * uMVMat * vPos;
+        float h = clamp(1. + aPos.y / uDepth, 0., 1.);
+        vCol = vec4(mix(vec3(.3, .15, .1), vec3(.8, .8, 1), h), 1);
+        shade = 1.;
+    }
+    `
+    const meshProgram = initShaderProgram(gl, vsMesh, fsSource);
+    programMeshInfo = {
+        program: meshProgram,
+        attributeLocations:{
+            pos: gl.getAttribLocation(meshProgram, 'aPos')
+        },
+        uniformLocations:{
+            MVMat: gl.getUniformLocation(meshProgram, 'uMVMat'),
+            PMat: gl.getUniformLocation(meshProgram, 'uPMat'),
+            Width: gl.getUniformLocation(meshProgram, 'uWidth'),
+            Height: gl.getUniformLocation(meshProgram, 'uHight'),
+            Depth: gl.getUniformLocation(meshProgram, 'uDepth'),
+            VPos: gl.getUniformLocation(meshProgram, 'uVPos')
         }
     }
-    let indexBuffer = gl.createBuffer();
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+}
 
-    return {position: positionBuffer, indices: indexBuffer, vertexCount: ip};
+//vertices is a Float32Array with x, height and y for each triangle corner
+function getGlBuffersMesh(vertices){
+    let positionBuffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
+    return {position: positionBuffer, vertexCount: vertices.length / 3};
 }
 
 function getGlBuffersPath(path){
-    p = new Float32Array(path.length * 3);
+    let p = new Float32Array(path.length * 3);
     let c = 0;
     for(let i = 0; i < path.length; ++i){
         p[c++] = path[i].x;
@@ -184,22 +207,14 @@ function getGlBuffersPath(path){
     let positionBuffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, p, gl.STATIC_DRAW);
-    if(!lineIndices || lineIndexLength < path.length){
-        lineIndexLength = path.length;
-        let ind = new Uint32Array(lineIndexLength);
-        for(let i = 0; i < lineIndexLength; ++i)
-            ind[i] = i;
-        lineIndices = gl.createBuffer();
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineIndices);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, ind, gl.STATIC_DRAW);
-
-    }
     return {position: positionBuffer, vertexCount: path.length};
 }
 
-//imageBuffers and lineBuffers contain gl buffers for image and line drawing
+//image is a GpuImage containing the heights, lineBuffers contains the gl buffers for line drawing (optional)
+//meshBuffers contains the gl buffers of a mesh which is drawn instead of the image (optional)
 //mouse delta is an object with an x and y variable containing the deltas on the mouse axes and z mouse wheel input
-function drawScene(imageBuffers, lineBuffers, mouseDelta, engraveInfo){
+//the optional panX and panY are the deltas in pixels by which the center of the camera is moved on the horizontal plane
+function drawScene(image, lineBuffers, meshBuffers, mouseDelta, engraveInfo){
     resizeCanvasToDisplaySize(gl.canvas);
     gl.viewport(0, 0, gl.canvas.width, gl.canvas.height);
     gl.clearColor(1, 1, 1, 1.0);  // Clear to black, fully opaque
@@ -225,31 +240,10 @@ function drawScene(imageBuffers, lineBuffers, mouseDelta, engraveInfo){
     if(pitch < 0) pitch = 0;
     dist *= 1 + mouseDelta.z * 1e-3;
     //console.log("pitch", pitch, "yaw", yaw, "dist", dist);
-    let MVMat = mat4.create();
-    mat4.translate(MVMat, MVMat,[0,  0, -dist]);
-    mat4.rotate(MVMat, MVMat, pitch * Math.PI / 180, [1, 0, 0]);
-    mat4.rotate(MVMat, MVMat, yaw * Math.PI / 180, [0, 1, 0]);
 
-
-    //image drawing
-    //vertex buffer binding
-    {
-        const numComponents = 1;
-        const type = gl.UNSIGNED_BYTE;
-        const normalize = true;
-        const stride = 0;
-        const offset = 0;
-        gl.bindBuffer(gl.ARRAY_BUFFER, imageBuffers.position);
-        gl.vertexAttribPointer(programInfo.attributeLocations.heights, numComponents, type, normalize, stride, offset);
-        gl.enableVertexAttribArray(programInfo.attributeLocations.heights);
-    }
-    //index buffer binding
-    {
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, imageBuffers.indices);
-    }
-    //binding uniform infos and shader program
+    //image size
     let width, height;
-    let imageAspect = engraveInfo.imHeight / engraveInfo.imWidth
+    let imageAspect = image.rows / image.cols;
     if(engraveInfo.widthSelected){
         width = engraveInfo.widthHeight;
         height = width * imageAspect;
@@ -258,20 +252,54 @@ function drawScene(imageBuffers, lineBuffers, mouseDelta, engraveInfo){
         height = engraveInfo.widthHeight;
         width = height / imageAspect;
     }
-    let pos = [-Math.sin(yaw * Math.PI / 180) * Math.cos(pitch * Math.PI / 180) * dist, Math.sin(pitch * Math.PI / 180) * dist, Math.cos(yaw * Math.PI / 180) * Math.cos(pitch * Math.PI / 180) * dist, 1];
-    {
+
+    //moving the center such that the workpiece follows the mouse, the center always stays on the workpiece
+    const sinYaw = Math.sin(yaw * Math.PI / 180), cosYaw = Math.cos(yaw * Math.PI / 180);
+    const pixelSize = 2 * dist * Math.tan(fieldOfView / 2) / gl.canvas.clientHeight;
+    const right = (mouseDelta.panX || 0) * pixelSize;
+    //the plane is foreshortened when looking from the side, limited to not move too fast for flat angles
+    const back = (mouseDelta.panY || 0) * pixelSize / Math.max(Math.sin(pitch * Math.PI / 180), .2);
+    viewCenter[0] += right * cosYaw - back * sinYaw;
+    viewCenter[1] += right * sinYaw + back * cosYaw;
+    viewCenter[0] = Math.max(-width / 2, Math.min(width / 2, viewCenter[0]));
+    viewCenter[1] = Math.max(-height / 2, Math.min(height / 2, viewCenter[1]));
+
+    let MVMat = mat4.create();
+    mat4.translate(MVMat, MVMat,[0,  0, -dist]);
+    mat4.rotate(MVMat, MVMat, pitch * Math.PI / 180, [1, 0, 0]);
+    mat4.rotate(MVMat, MVMat, yaw * Math.PI / 180, [0, 1, 0]);
+    mat4.translate(MVMat, MVMat, [-viewCenter[0], 0, -viewCenter[1]]);
+
+    //image drawing
+    //binding uniform infos and shader program
+    let pos = [viewCenter[0] - sinYaw * Math.cos(pitch * Math.PI / 180) * dist, Math.sin(pitch * Math.PI / 180) * dist, viewCenter[1] + cosYaw * Math.cos(pitch * Math.PI / 180) * dist, 1];
+    if(meshBuffers){
+        gl.bindBuffer(gl.ARRAY_BUFFER, meshBuffers.position);
+        gl.vertexAttribPointer(programMeshInfo.attributeLocations.pos, 3, gl.FLOAT, false, 0, 0);
+        gl.enableVertexAttribArray(programMeshInfo.attributeLocations.pos);
+        gl.useProgram(programMeshInfo.program);
+        gl.uniformMatrix4fv(programMeshInfo.uniformLocations.PMat, false, PMat);
+        gl.uniformMatrix4fv(programMeshInfo.uniformLocations.MVMat, false, MVMat);
+        gl.uniform1f(programMeshInfo.uniformLocations.Width, width);
+        gl.uniform1f(programMeshInfo.uniformLocations.Height, height);
+        gl.uniform1f(programMeshInfo.uniformLocations.Depth, engraveInfo.depth);
+        gl.uniform4fv(programMeshInfo.uniformLocations.VPos, pos);
+        gl.drawArrays(gl.TRIANGLES, 0, meshBuffers.vertexCount);
+        gl.disableVertexAttribArray(programMeshInfo.attributeLocations.pos);
+    }
+    else{
         gl.useProgram(programInfo.program);
         gl.uniformMatrix4fv(programInfo.uniformLocations.PMat, false, PMat);
         gl.uniformMatrix4fv(programInfo.uniformLocations.MVMat, false, MVMat);
-        gl.uniform1ui(programInfo.uniformLocations.ImWidth, engraveInfo.imWidth);
-        gl.uniform1ui(programInfo.uniformLocations.ImHeight, engraveInfo.imHeight);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, image.texture);
+        gl.uniform1i(programInfo.uniformLocations.Image, 0);
         gl.uniform1f(programInfo.uniformLocations.Width, width);
         gl.uniform1f(programInfo.uniformLocations.Height, height);
         gl.uniform1f(programInfo.uniformLocations.Depth, engraveInfo.depth);
         gl.uniform4fv(programInfo.uniformLocations.VPos, pos);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 2 * image.cols, image.rows - 1);
     }
-
-    gl.drawElements(gl.TRIANGLES, imageBuffers.vertexCount, gl.UNSIGNED_INT, 0);
 
     //line drawing
     if(lineBuffers){
@@ -291,8 +319,8 @@ function drawScene(imageBuffers, lineBuffers, mouseDelta, engraveInfo){
         gl.uniform1f(programLineInfo.uniformLocations.Height, height);
         gl.uniform4fv(programLineInfo.uniformLocations.VPos, pos);
 
-        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, lineIndices);
-        gl.drawElements(gl.LINE_STRIP, lineBuffers.vertexCount, gl.UNSIGNED_INT, 0);
+        gl.drawArrays(gl.LINE_STRIP, 0, lineBuffers.vertexCount);
+        gl.disableVertexAttribArray(programLineInfo.attributeLocations.pos);
     }
 }
 

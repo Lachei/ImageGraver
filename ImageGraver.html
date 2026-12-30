@@ -3,8 +3,6 @@
     <head>
         <meta charset="utf-8">
         <title>Image Graver Program</title>
-        <!--<script src="https://docs.opencv.org/4.5.4/opencv.js" type="text/javascript"></script>-->
-        <script src="opencv.js" type="text/javascript"></script>
         <script src="https://cdn.plot.ly/plotly-2.8.3.min.js"></script>
         <link href = "ImageGraver.css" rel = "stylesheet" type="text/css"/>
     </head>
@@ -53,7 +51,6 @@
                     
                     <hr class = "dashed">
                     <p>Add command to commands queue:</p>
-                    <button type = "button" id = "cmdConvertToGrey" onclick = "addCommand('cmdConvertToGrey')">Convert to grey</button><br>
                     <button type = "button" id = "cmdResize" onclick = "addCommand('cmdResize')">Resize</button><br>
                     <button type = "button" id = "cmdSmoothImage" onclick = "addCommand('cmdSmoothImage')">Smooth image</button><br>
                     <button type = "button" id = "cmdNormalizeImage" onclick = "addCommand('cmdNormalizeImage')">Normalize image</button><br>
@@ -61,6 +58,7 @@
                     <button type = "button" id = "cmdColorTransformImage" onclick = "addCommand('cmdColorTransformImage')">Color Transform image</button><br>
                     <button type = "button" id = "cmdHistEqualizationImage" onclick = "addCommand('cmdHistEqualizationImage')">Histogram equalize image</button><br>
                     <button type = "button" id = "cmdCreateGcode" onclick = "addCommand('cmdCreateGcode')">Create Gcode</button><br>
+                    <button type = "button" id = "cmdCreateContourGcode" onclick = "addCommand('cmdCreateContourGcode')">Create Contour Gcode</button><br>
                     <hr class = "dashed">
                     <p>Inspector:</p>
                     <div id = "inspectorDiv"></div>
@@ -106,10 +104,11 @@
     <script type = "text/javascript" src = "matrix.js"></script>
     <script type = "text/javascript" src = "webgl.js"></script>
     <script type = "text/javascript" src = "Gcode.js"></script>
-    <script type = "text/javascript" src = "bridged-worker.js"></script>
+    <script type = "text/javascript" src = "ImageOps.js"></script>
     <script type = "text/javascript" src = "Selectable.js"></script>
     <script type = "text/javascript" src = "Tools.js"></script>
     <script type = "text/javascript" src = "Paths.js"></script>
+    <script type = "text/javascript" src = "ContourPaths.js"></script>
     <script type = "text/javascript" src = "ImageGraver.js"></script>
     <footer>
 
