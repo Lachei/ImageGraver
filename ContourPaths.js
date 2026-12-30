@@ -1,5 +1,5 @@
 // Path creation for the "Create Contour Gcode" command
-// 1. the grey image is reduced to a few levels, the borders between the levels are converted to vector outlines (lines and
+// 1. the grey image is reduced to a few levels (for pockets at the average height of their pixels), the borders between the levels are converted to vector outlines (lines and
 //    bezier curves as in an svg)
 // 2. a multi level mesh is created from the outlines for the 3d view
 // 3. the tool paths are created layer by layer from the outlines: clearing with the clear tool, clearing of the areas the
@@ -21,12 +21,15 @@ const MAX_FIELD_CELLS = 2e6;
 // The values at the border of the grid have to be negative
 function getIsoLines(values, cols, rows){
     // crossings are identified by the grid edge they are on: 2 * index for the edge to the right, +1 for the edge downwards
-    const next = new Int32Array(2 * cols * rows).fill(-1);
+    // next contains the following edge + 1, 0 if there is none
+    const next = new Int32Array(2 * cols * rows);
     const starts = [];
     for(let y = 0; y < rows - 1; ++y){
+        let b = values[y * cols] >= 0, c = values[(y + 1) * cols] >= 0;
         for(let x = 0; x < cols - 1; ++x){
             const i = y * cols + x;
-            const a = values[i] >= 0, b = values[i + 1] >= 0, c = values[i + cols + 1] >= 0, d = values[i + cols] >= 0;
+            const a = b, d = c;
+            b = values[i + 1] >= 0, c = values[i + cols + 1] >= 0;
             if(a == b && b == c && c == d) continue;
             const edges = [2 * i, 2 * (i + 1) + 1, 2 * (i + cols), 2 * i + 1];
             const leaving = [a && !b, b && !c, c && !d, d && !a];
@@ -36,22 +39,22 @@ function getIsoLines(values, cols, rows){
             for(let e = 0; e < 4; ++e){
                 if(!leaving[e]) continue;
                 const to = isSaddle ? (e + (connected ? 1 : 3)) % 4 : entering.indexOf(true);
-                next[edges[e]] = edges[to];
+                next[edges[e]] = edges[to] + 1;
                 starts.push(edges[e]);
             }
         }
     }
     const lines = [];
     for(const start of starts){
-        if(next[start] < 0) continue;
+        if(!next[start]) continue;
         const line = [];
-        for(let edge = start; next[edge] >= 0;){
+        for(let edge = start; next[edge];){
             const i = edge >> 1, j = edge & 1 ? i + cols : i + 1;
             const t = values[i] / (values[i] - values[j]);
             const x = i % cols, y = Math.floor(i / cols);
             line.push(edge & 1 ? new Point2D(x, y + t) : new Point2D(x + t, y));
-            const following = next[edge];
-            next[edge] = -1;
+            const following = next[edge] - 1;
+            next[edge] = 0;
             edge = following;
         }
         lines.push(line);
@@ -215,7 +218,11 @@ function fitCurve(points, startDir, endDir, tolerance, window, segments){
     for(let i = 1; i < n; ++i) params.push(params[i - 1] + Math.sqrt(distance2(points[i - 1], points[i])));
     const total = params[n - 1];
     for(let i = 0; i < n; ++i) params[i] /= total;
-    let b, c, error, worst;
+    let b, c, error, worst, isClose = false;
+    const curveAt = t => {
+        const s = 1 - t, f = [s * s * s, 3 * s * s * t, 3 * s * t * t, t * t * t];
+        return new Point2D(f[0] * a.x + f[1] * b.x + f[2] * c.x + f[3] * d.x, f[0] * a.y + f[1] * b.y + f[2] * c.y + f[3] * d.y);
+    };
     for(let iteration = 0; iteration < 6; ++iteration){
         let c00 = 0, c01 = 0, c11 = 0, x0 = 0, x1 = 0;
         for(let i = 0; i < n; ++i){
@@ -231,6 +238,13 @@ function fitCurve(points, startDir, endDir, tolerance, window, segments){
         if(!(l0 > .1 * total && l1 > .1 * total && l0 < total && l1 < total)) l0 = l1 = total / 3;
         b = new Point2D(a.x + l0 * startDir.x, a.y + l0 * startDir.y);
         c = new Point2D(d.x - l1 * endDir.x, d.y - l1 * endDir.y);
+        // The errors at the points do not show loops of the curve in between of them
+        isClose = true;
+        for(let i = 1; i < n && isClose; ++i){
+            const limit = 2 * tolerance + Math.min(.5, .25 * Math.sqrt(distance2(points[i - 1], points[i])));
+            for(const f of [.25, .5, .75])
+                if(segmentDistance2(curveAt(params[i - 1] + f * (params[i] - params[i - 1])), points[i - 1], points[i]) > limit * limit) isClose = false;
+        }
         error = 0, worst = n >> 1;
         for(let i = 1; i < n - 1; ++i){
             const t = params[i], s = 1 - t, p = points[i];
@@ -242,10 +256,14 @@ function fitCurve(points, startDir, endDir, tolerance, window, segments){
             const l = dx * dx + dy * dy;
             if(l > 0) params[i] = Math.max(0, Math.min(1, t - (x * dx + y * dy) / l));     // closest point on the curve
         }
-        if(error < tolerance * tolerance) break;
+        if(isClose && error < tolerance * tolerance) break;
     }
-    if(error < tolerance * tolerance || n < 8){
+    if(isClose && (error < tolerance * tolerance || n < 8)){
         segments.push([b, c, d]);
+        return;
+    }
+    if(n < 8){      // there is no useful curve through these points
+        for(let i = 1; i < n; ++i) segments.push([points[i]]);
         return;
     }
     const split = Math.max(n >> 2, Math.min(n - 1 - (n >> 2), worst));     // avoiding very short pieces
@@ -341,8 +359,8 @@ function fitOutline(line){
     return {start: corners[sharp[0]], segments: segments};
 }
 
-// converts an outline to line segments
-function flattenOutline(outline){
+// Converts an outline to line segments. Curves next to the border can slightly leave the workpiece, thus the points are limited to it
+function flattenOutline(outline, width, height){
     const points = [outline.start];
     for(const segment of outline.segments){
         const a = points[points.length - 1];
@@ -359,7 +377,7 @@ function flattenOutline(outline){
             points.push(new Point2D(f[0] * a.x + f[1] * b.x + f[2] * c.x + f[3] * d.x, f[0] * a.y + f[1] * b.y + f[2] * c.y + f[3] * d.y));
         }
     }
-    return cleanLine(points);
+    return cleanLine(points.map(p => new Point2D(Math.max(0, Math.min(width, p.x)), Math.max(0, Math.min(height, p.y)))));
 }
 
 // removes points which are on top of each other or in the middle of a straight line
@@ -371,6 +389,28 @@ function cleanLine(points){
         return Math.abs(ux * vy - uy * vx) > 1e-6 * Math.hypot(ux, uy) * Math.hypot(vx, vy) || ux * vx + uy * vy < 0;
     });
     return line.length < 3 ? [] : line;
+}
+
+// Returns the grey values of the levels from 255 down to 0, evenly distributed. thresholds[i] is the border between the
+// levels i and i + 1, values up to it are part of the lower level i + 1
+function getUniformLevels(count){
+    const levels = Array.from({length: count}, (_, i) => 255 * (1 - i / (count - 1)));
+    return {levels: levels, thresholds: levels.slice(1).map((l, i) => (l + levels[i]) / 2)};
+}
+
+// Same borders, but each level is moved to the average of the grey values which belong to it. The first and the last one stay
+// at 255 and 0, levels without any pixels stay where they are
+function getAveragedLevels(grey, count){
+    const {levels, thresholds} = getUniformLevels(count);
+    const histogram = new Float64Array(256);
+    for(const v of grey) ++histogram[v];
+    const sums = levels.map(() => 0), counts = levels.map(() => 0);
+    for(let v = 0; v < 256; ++v){
+        const i = thresholds.filter(t => v <= t).length;
+        sums[i] += v * histogram[v];
+        counts[i] += histogram[v];
+    }
+    return {levels: levels.map((l, i) => i > 0 && i < count - 1 && counts[i] ? sums[i] / counts[i] : l), thresholds: thresholds};
 }
 
 // grey contains one byte per pixel. Returns the outlines of the area darker than threshold (0 - 1) scaled to the work size
@@ -407,12 +447,12 @@ function mirrorOutline(outline, width){
 }
 
 // all layers are painted on top of each other, the lowest one in black
-function getSvgString(layers, width, height){
+function getSvgString(layers, levels, width, height){
     const point = p => p.x.toFixed(3) + ' ' + p.y.toFixed(3);
     let svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + width + 'mm" height="' + height + 'mm" viewBox="0 0 ' + width + ' ' + height + '">\n';
     svg += '<rect width="100%" height="100%" fill="white"/>\n';
     layers.forEach((outlines, i) => {
-        const grey = Math.round(255 * (1 - (i + 1) / layers.length));
+        const grey = Math.round(levels[i + 1]);
         const path = outlines.map(o => 'M' + point(o.start) + o.segments.map(s => (s.length == 1 ? 'L' : 'C') + s.map(point).join(' ')).join('') + 'Z');
         svg += '<path fill="rgb(' + grey + ',' + grey + ',' + grey + ')" fill-rule="evenodd" d="' + path.join('') + '"/>\n';
     });
@@ -435,13 +475,15 @@ class Field{
     toGrid(v){ return v / this.cell + 2; }
     toWorld(v){ return (v - 2) * this.cell; }
 
-    // distance to the lines, positive inside of the region
-    async signedDistance(lines){
+    // Distance to the lines. For closed lines it is positive inside of the region
+    // Distances above maxDistance can be too large, limiting it is faster
+    async lineDistance(lines, closed, maxDistance){
         const {cols, rows} = this;
+        if(!closed && !lines.length) return new Float32Array(cols * rows).fill(Infinity);
         const segments = [], seeds = new Float32Array(cols * rows).fill(-1), seedDist = new Float32Array(cols * rows).fill(Infinity);
         const crossings = Array.from({length: rows}, () => []);
         for(const line of lines){
-            for(let i = 0; i < line.length; ++i){
+            for(let i = 0; i < line.length - (closed ? 0 : 1); ++i){
                 const p = line[i], q = line[(i + 1) % line.length];
                 const a = new Point2D(this.toGrid(p.x), this.toGrid(p.y)), b = new Point2D(this.toGrid(q.x), this.toGrid(q.y));
                 const steps = Math.ceil(2 * Math.sqrt(distance2(a, b))) + 1;
@@ -456,26 +498,59 @@ class Field{
                     crossings[y].push(a.x + (y - a.y) / (b.y - a.y) * (b.x - a.x));
             }
         }
-        const dist = await getDistances(seeds, cols, rows, segments);
+        const dist = await getDistances(seeds, cols, rows, segments, this.cell, maxDistance && maxDistance / this.cell);
+        if(!closed) return dist;
         for(let y = 0; y < rows; ++y){
-            const row = crossings[y].sort((a, b) => a - b);
-            for(let x = 0, c = 0; x < cols; ++x){
-                while(c < row.length && row[c] <= x) ++c;
-                dist[y * cols + x] *= c & 1 ? this.cell : -this.cell;
+            const row = crossings[y].sort((a, b) => a - b), start = y * cols;
+            row.push(Infinity);
+            for(let x = 0, c = 0; x < cols;){       // negative outside, which is before each second crossing
+                const end = Math.min(cols, Math.max(x, Math.ceil(row[c])));
+                if(!(c & 1)) for(let i = start + x; i < start + end; ++i) dist[i] = -dist[i];
+                x = end;
+                ++c;
             }
         }
         return dist;
     }
 
-    // distance to the closest grid point for which isSeed(index) is true. Infinite if there is none
-    async distanceTo(isSeed){
-        const seeds = new Float32Array(this.cols * this.rows).fill(-1);
-        let any = false;
-        for(let i = 0; i < seeds.length; ++i)
-            if(isSeed(i)) seeds[i] = i, any = true;
-        if(!any) return seeds.fill(Infinity);
-        const dist = await getDistances(seeds, this.cols, this.rows, null);
-        return dist.map(d => d * this.cell);
+    signedDistance(lines){ return this.lineDistance(lines, true); }
+
+    // Distance to the closest of the grid points with the given indices. Distances above maxDistance can be too large
+    async distanceTo(points, maxDistance){
+        const {cols, rows, cell} = this, count = cols * rows, reach = Math.ceil(maxDistance / cell);
+        if(points.length * (2 * reach + 1) ** 2 > 2e7){
+            const seeds = new Float32Array(count).fill(-1);
+            for(const i of points) seeds[i] = i;
+            return getDistances(seeds, cols, rows, null, cell, reach);
+        }
+        // only few points, this is faster than using the graphics card
+        const dist = new Float32Array(count).fill(Infinity);
+        for(const i of points){
+            const px = i % cols, py = (i - px) / cols;
+            for(let y = Math.max(0, py - reach); y <= Math.min(rows - 1, py + reach); ++y){
+                for(let x = Math.max(0, px - reach); x <= Math.min(cols - 1, px + reach); ++x){
+                    const d = (x - px) * (x - px) + (y - py) * (y - py), j = y * cols + x;
+                    if(d < dist[j]) dist[j] = d;
+                }
+            }
+        }
+        for(let i = 0; i < count; ++i) dist[i] = Math.sqrt(dist[i]) * cell;
+        return dist;
+    }
+
+    // min(values - offset, limit) for all grid points, limit is optional
+    shrink(values, offset, limit){
+        const res = new Float32Array(values.length);
+        if(limit) for(let i = 0; i < res.length; ++i) res[i] = Math.min(values[i] - offset, limit[i]);
+        else for(let i = 0; i < res.length; ++i) res[i] = values[i] - offset;
+        return res;
+    }
+
+    // limits the area with positive values to everything closer than reach to one of the points
+    async limitToSurrounding(values, points, reach){
+        const res = await this.distanceTo(points, reach + 2 * this.cell);
+        for(let i = 0; i < res.length; ++i) res[i] = Math.min(values[i], reach - res[i]);
+        return res;
     }
 
     // positive inside of the workpiece
@@ -510,20 +585,60 @@ class Field{
     // Neighbouring lines are connected by moving straight down to the next line if this stays in the area with positive
     // allowed values. There are no diagonal movements
     getZigZag(values, allowed, lineDistance){
+        const ys = [];
+        for(let y = lineDistance / 2; y < this.height; y += lineDistance) ys.push(y);
+        return this.getZigZagLines(values, allowed, ys);
+    }
+
+    // Same, but the lines are positioned separately for each connected area to fit its height. With coverEnds the first and the
+    // last line are exactly at the ends of the area, otherwise up to half of the line distance away from them
+    getFittedZigZag(values, allowed, lineDistance, coverEnds){
+        const {cols} = this, labels = new Int32Array(values.length), paths = [];
+        for(let i = 0, label = 0; i < values.length; ++i){
+            if(!(values[i] >= 0) || labels[i]) continue;
+            const area = {labels, label: ++label, left: cols, right: 0}, stack = [i];
+            let bottom = 0;
+            labels[i] = label;
+            while(stack.length){
+                const j = stack.pop(), x = j % cols;
+                area.left = Math.min(area.left, x);
+                area.right = Math.max(area.right, x);
+                bottom = Math.max(bottom, Math.floor(j / cols));
+                for(const n of [j - 1, j + 1, j - cols, j + cols])
+                    if(values[n] >= 0 && !labels[n]) labels[n] = label, stack.push(n);
+            }
+            const top = Math.floor(i / cols), height = (bottom - top) * this.cell;
+            const count = Math.max(1, Math.ceil(height / lineDistance - 1e-6)), ys = [];
+            if(coverEnds && height > 0) for(let l = 0; l <= count; ++l) ys.push(this.toWorld(top) + l * height / count);
+            else for(let l = 0; l < count; ++l) ys.push(this.toWorld(top) + (l + .5) * height / count);
+            paths.push(...this.getZigZagLines(values, allowed, ys, area));
+        }
+        return paths;
+    }
+
+    // creates the lines at the positions ys. If area is set only the parts of the lines in this connected area are used
+    getZigZagLines(values, allowed, ys, area){
         const {cols} = this;
+        const left = area ? area.left - 1 : 0, right = area ? area.right + 1 : cols - 1;
         let open = [];
         const paths = [];
-        for(let y = lineDistance / 2; y < this.height; y += lineDistance){
+        for(const y of ys){
             const gy = this.toGrid(y), row = Math.floor(gy) * cols, t = gy % 1;
             const at = x => (1 - t) * values[row + x] + t * values[row + cols + x];
+            const isInArea = (start, end) => {
+                if(!area) return true;
+                for(let x = Math.floor(this.toGrid(start)); x <= Math.ceil(this.toGrid(end)); ++x)
+                    if(area.labels[row + x] == area.label || area.labels[row + cols + x] == area.label) return true;
+                return false;
+            };
             const intervals = [];
-            let start = 0;
-            for(let x = 1, last = at(0); x < cols; ++x){
+            let start = this.toWorld(left);
+            for(let x = left + 1, last = at(left); x <= right; ++x){
                 const cur = at(x);
                 if((last >= 0) != (cur >= 0)){
                     const pos = this.toWorld(x - 1 + last / (last - cur));
                     if(cur >= 0) start = pos;
-                    else intervals.push([new Point2D(start, y), new Point2D(pos, y)]);
+                    else if(isInArea(start, pos)) intervals.push([new Point2D(start, y), new Point2D(pos, y)]);
                 }
                 last = cur;
             }
@@ -767,35 +882,61 @@ class ToolPaths{
 const toClosedPaths = lines => lines.map(line => ({points: simplify(line, PATH_TOLERANCE, true), closed: true}));
 
 // Creates the paths to remove all material from the area in which floor is positive (the flat area at the bottom of a layer).
-// The contour tool is only used where the clear tool does not fit.
-// contourRadius is the radius of the contour tool at the floor, 0 for v-bits.
-// allowance is the width of the strip along the border which the clear tool leaves for the contour pass
-async function addClearPaths(paths, field, floor, border, tools, contourRadius, contourLineDistance, allowance, startDepth, endDepth){
+// The contour tool, a v-bit, is only used where the clear tool does not fit.
+async function addClearPaths(paths, field, floor, border, tools, contourLineDistance, startDepth, endDepth){
     const {contourTool, clearTool, clearLineDistance} = tools;
     if(!clearTool) return;  // clearing is disabled
     const clearRadius = clearTool.diameter / 2, tolerance = field.cell;
     // border limits the tool center to the workpiece, it is negative at the border of the field
-    const centers = floor.map((d, i) => Math.min(d - clearRadius - allowance, border[i]));
+    const centers = field.shrink(floor, clearRadius, border);
     paths.add(clearTool, field.getZigZag(centers, centers, clearLineDistance), startDepth, endDepth);
-    paths.add(clearTool, field.getClosedPaths(centers), startDepth, endDepth);
-    if(contourTool === clearTool) return;
+    const clearOutlines = field.getClosedPaths(centers);
+    paths.add(clearTool, clearOutlines, startDepth, endDepth);
 
-    const clearDist = await field.distanceTo(i => centers[i] >= 0);
-    const contourCenters = floor.map((d, i) => Math.min(d - contourRadius, border[i]));
-    // the contour pass itself also clears the area next to the contour
-    const contourDist = contourRadius > 0 ? await field.distanceTo(i => contourCenters[i] < 0) : null;
-    // in pockets even tiny remains would stay as pins
-    const margin = contourRadius > 0 ? 0 : tolerance;
-    const isLeft = i => contourCenters[i] > tolerance && clearDist[i] > clearRadius + margin && (!contourDist || contourDist[i] > contourRadius);
-    const leftDist = await field.distanceTo(isLeft);
-    const reach = Math.max(contourRadius, contourLineDistance / 2) + tolerance;
-    const left = contourCenters.map((d, i) => Math.min(d, reach - leftDist[i]));
+    const contourCenters = field.shrink(floor, 0, border), remaining = [];
+    const clearDist = await field.lineDistance(clearOutlines.map(l => [...l.points, l.points[0]]), false, clearRadius + 2 * tolerance);
+    for(let i = 0; i < centers.length; ++i)
+        if(contourCenters[i] > tolerance && centers[i] < 0 && clearDist[i] > clearRadius + tolerance) remaining.push(i);
+    const left = await field.limitToSurrounding(contourCenters, remaining, contourLineDistance / 2 + tolerance);
     paths.add(contourTool, field.getZigZag(left, contourCenters, contourLineDistance), startDepth, endDepth);
+}
+
+// Creates the paths for a layer of a pocket. The only pass along the border is the one of the contour tool at the end.
+// The zig zag lines to clear the area stop 1/3 of the tool diameter before the border
+async function addPocketPaths(paths, field, dist, border, tools, overlap, startDepth, endDepth){
+    const {contourTool, clearTool, clearLineDistance} = tools;
+    const clearRadius = clearTool.diameter / 2, contourRadius = contourTool.diameter / 2;
+    const contours = field.getClosedPaths(field.shrink(dist, contourRadius));
+    // The strip left at the border has to be removed by the contour tool in a single pass. The ends of the zig zag lines
+    // are round, thus the strip gets wider between two lines
+    const roundness = clearRadius - Math.sqrt(clearRadius ** 2 - clearLineDistance ** 2 / 4);
+    const allowance = Math.max(0, Math.min(clearTool.diameter / 3, .9 * contourTool.diameter - roundness));
+    const centers = field.shrink(dist, clearRadius + allowance, border);
+    const lines = field.getFittedZigZag(centers, centers, clearLineDistance, true);
+    paths.add(clearTool, lines, startDepth, endDepth);
+
+    // Remove what is still left with additional lines of the contour tool. The contour pass removes everything up to
+    // its diameter away from the border
+    const cutDist = await field.lineDistance(lines.map(l => l.points), false, clearRadius + 2 * field.cell);
+    let remaining = [];
+    for(let i = 0; i < dist.length; ++i)
+        if(dist[i] > contourTool.diameter && cutDist[i] > clearRadius) remaining.push(i);
+    const extraLines = [], reach = contourRadius / 2;
+    const contourCenters = remaining.length ? field.shrink(dist, contourRadius + contourTool.diameter / 3, border) : null;
+    for(let i = 0; i < 3 && remaining.length; ++i){
+        const left = await field.limitToSurrounding(contourCenters, remaining, reach);
+        const newLines = field.getFittedZigZag(left, contourCenters, Math.min(2 * reach, contourTool.diameter * overlap), false);
+        extraLines.push(...newLines);
+        const newDist = await field.lineDistance(newLines.map(l => l.points), false, contourRadius + 2 * field.cell);
+        remaining = remaining.filter(j => newDist[j] > contourRadius);
+    }
+    paths.add(contourTool, extraLines, startDepth, endDepth);
+    paths.add(contourTool, contours, startDepth, endDepth);
 }
 
 // Creates all outlines, the mesh and the tool paths
 // grey contains one byte per pixel. The results are mirrored for stamps
-// Returns {sections, mesh, outlines}
+// Returns {sections, mesh, outlines, levels, thresholds}
 async function createContourPaths(command, width, height, depth, grey, cols, rows, tools){
     const type = command.contourType.selected;
     const isPocket = type == "Pocket", isStamp = type == "Engrave Stamp";
@@ -809,8 +950,11 @@ async function createContourPaths(command, width, height, depth, grey, cols, row
     if(!isPocket && contourTool.type != "V-Bit") throw new Error(type + " needs a V-Bit as tool.");
     depth = Math.abs(depth);
     if(!(width > 0 && height > 0 && depth > 0)) throw new Error("The engrave size and depth have to be larger than 0.");
-    const layerCount = command.levelCount - 1;
-    const step = depth / layerCount;
+    const levelCount = command.levelCount;
+    if(!(Number.isInteger(levelCount) && levelCount >= 2 && levelCount <= 256)) throw new Error("The level count has to be between 2 and 256.");
+    const {levels, thresholds} = isPocket ? getAveragedLevels(grey, levelCount) : getUniformLevels(levelCount);
+    const layerCount = levels.length - 1;
+    const step = depth / layerCount;    // only for the engrave types, the depth of a pocket level depends on its grey value
     if(useClearing && !(command.clearOverlap > 0 && command.clearOverlap <= 100)) throw new Error("The clear overlap has to be between 0 and 100 percent.");
     const clearLineDistance = useClearing ? clearTool.diameter * command.clearOverlap / 100 : 0;
     const space = isStamp ? command.space : 0;
@@ -823,12 +967,8 @@ async function createContourPaths(command, width, height, depth, grey, cols, row
         if(step > maxDepth + 1e-6) throw new Error(contourTool.name + " can only cut " + maxDepth.toFixed(2) + " mm deep, but each level is " + step.toFixed(2)
             + " mm deep. Reduce the engrave depth, increase the level count or use a larger V-Bit.");
     }
-    const contourRadius = isPocket ? contourTool.diameter / 2 : 0;
     // lines of the v-bit on flat areas leave ridges with a height of .1 mm
-    const contourLineDistance = isPocket ? contourTool.diameter * command.clearOverlap / 100 : Math.max(.1, .2 * slope);
-    // Clearing of pockets stops 1/3 of the tool diameter before the border, the rest is removed by the contour pass.
-    // The strip can not be wider than what the contour tool removes in a single pass
-    const allowance = isPocket ? Math.min(clearTool.diameter / 3, .9 * contourTool.diameter) : 0;
+    const contourLineDistance = Math.max(.1, .2 * slope);
     const toolSettings = {contourTool, clearTool, clearLineDistance};
 
     const cell = Math.max(Math.min(width / cols, height / rows, (clearTool || contourTool).diameter / 10, contourTool.diameter / 10, .1), Math.sqrt(width * height / MAX_FIELD_CELLS), width / 4000, height / 4000);
@@ -838,23 +978,25 @@ async function createContourPaths(command, width, height, depth, grey, cols, row
     // outlines and distances of all layers
     const outlines = [], layers = [];
     for(let i = 0; i < layerCount; ++i){
-        outlines.push(vectorize(grey, cols, rows, (layerCount - i - .5) / layerCount, width, height)
+        outlines.push(vectorize(grey, cols, rows, thresholds[i] / 255, width, height)
             .map(outline => isStamp ? mirrorOutline(outline, width) : outline));
-        let lines = outlines[i].map(flattenOutline).filter(line => line.length);
+        let lines = outlines[i].map(outline => flattenOutline(outline, width, height)).filter(line => line.length);
         let dist = await field.signedDistance(lines);
         let tolerance = 4 * CURVE_TOLERANCE;
         if(i > 0 && !isPocket){
             // the walls of the upper layers are not vertical, thus this layer has to keep distance to them
             const upper = layers[i - 1].dist;
-            if(dist.some((d, j) => d > 0 && upper[j] - step * slope < d - cell / 10)){
-                lines = field.getOutlines(dist.map((d, j) => Math.min(d, upper[j] - step * slope)));
+            const limited = field.shrink(upper, step * slope, dist);
+            if(limited.some((d, j) => d < dist[j] - cell / 10 && dist[j] > 0)){
+                lines = field.getOutlines(limited);
                 dist = await field.signedDistance(lines);
                 tolerance = 12 * CURVE_TOLERANCE;
             }
         }
         // the space of stamps is left at the bottom of the lowest layer
-        const layerDepth = isStamp && i == layerCount - 1 ? step - space : step;
-        const layer = {lines, dist, top: -i * step, bottom: -i * step - layerDepth, wallWidth: layerDepth * slope};
+        const top = -depth * (1 - levels[i] / 255), bottom = -depth * (1 - levels[i + 1] / 255) + (i == layerCount - 1 ? space : 0);
+        const layerDepth = top - bottom;
+        const layer = {lines, dist, top: top, bottom: bottom, wallWidth: layerDepth * slope};
         if(!isPocket) layer.carve = await getCarvePositions(lines, layer.wallWidth, Math.max(cell, .1), tolerance);
         layers.push(layer);
     }
@@ -868,23 +1010,24 @@ async function createContourPaths(command, width, height, depth, grey, cols, row
         let startDepth = 0;
         for(let i = layerCount - 1; i >= 0; --i){
             const endDepth = -stampDepth - layers[i].top;
-            await addClearPaths(paths, field, layers[i].dist.map(d => -d), border, toolSettings, 0, contourLineDistance, 0, startDepth, endDepth);
+            await addClearPaths(paths, field, layers[i].dist.map(d => -d), border, toolSettings, contourLineDistance, startDepth, endDepth);
             paths.add(contourTool, toClosedPaths(layers[i].lines), startDepth, endDepth);
             startDepth = endDepth;
         }
     }
     else{
         for(const layer of layers){
-            const floor = isPocket ? layer.dist : layer.dist.map(d => d - layer.wallWidth);
-            await addClearPaths(paths, field, floor, border, toolSettings, contourRadius, contourLineDistance, allowance, layer.top, layer.bottom);
-            let contours;
-            if(isPocket) contours = field.getClosedPaths(layer.dist.map(d => d - contourRadius));
-            else contours = layer.carve.map(line => ({points: simplify(removeDetours(line, PATH_TOLERANCE).map(p => new Point3D(p.x, p.y, layer.top - p.radius / slope)), PATH_TOLERANCE, true), closed: true}));
+            if(isPocket){
+                await addPocketPaths(paths, field, layer.dist, border, toolSettings, command.clearOverlap / 100, layer.top, layer.bottom);
+                continue;
+            }
+            await addClearPaths(paths, field, field.shrink(layer.dist, layer.wallWidth), border, toolSettings, contourLineDistance, layer.top, layer.bottom);
+            const contours = layer.carve.map(line => ({points: simplify(removeDetours(line, PATH_TOLERANCE).map(p => new Point3D(p.x, p.y, layer.top - p.radius / slope)), PATH_TOLERANCE, true), closed: true}));
             paths.add(contourTool, contours, layer.top, layer.bottom);
         }
     }
     if(!paths.sections.length) throw new Error("There is nothing to cut, either the image has only a single level or the tools are too large.");
-    return {sections: paths.sections, mesh: mesh, outlines: outlines};
+    return {sections: paths.sections, mesh: mesh, outlines: outlines, levels: levels, thresholds: thresholds};
 }
 
 // flat areas for each level connected by walls
@@ -905,7 +1048,7 @@ function createLevelMesh(layers, field, isPocket, isStamp){
             const slope = layer.wallWidth / (layer.top - layer.bottom);
             for(const line of layer.carve)
                 mesh.addWall(line.map(p => new Point3D(p.border.x, p.border.y, toZ(layer.top))), line.map(p => new Point3D(p.x, p.y, toZ(layer.top - p.radius / slope))));
-            area = field.getOutlines(layer.dist.map(d => d - layer.wallWidth));
+            area = field.getOutlines(field.shrink(layer.dist, layer.wallWidth));
         }
     }
     mesh.addArea(area, toZ(layers[layers.length - 1].bottom));

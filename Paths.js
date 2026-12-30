@@ -164,6 +164,83 @@ function optimizePath(path, tolerance){
     return res;
 }
 
+// Returns the bounds which are set for a gcode command, centered on the workpiece, or null if the output is not limited
+function getOutputBounds(command, workWidth, workHeight){
+    const shape = command.outputBounds.selected;
+    if(shape == "None") return null;
+    const isCircle = shape == "Circle";
+    const width = isCircle ? command.boundsDiameter : command.boundsWidth, height = isCircle ? command.boundsDiameter : command.boundsHeight;
+    if(!(width > 0 && height > 0)) throw new Error("The size of the output bounds has to be larger than 0.");
+    return {isCircle: isCircle, x: workWidth / 2, y: workHeight / 2, halfWidth: width / 2, halfHeight: height / 2};
+}
+
+// Removes all cuts for which the tool center is outside of the bounds. Cuts crossing the border end exactly there, the tool is
+// then lifted and moved at the safe height to the position at which the path enters the bounds again
+function clipPath(path, bounds){
+    const {isCircle, x, y, halfWidth, halfHeight} = bounds;
+    const EPSILON = 1e-6;
+    const isInside = p => isCircle ? Math.hypot(p.x - x, p.y - y) <= halfWidth + EPSILON
+        : Math.abs(p.x - x) <= halfWidth + EPSILON && Math.abs(p.y - y) <= halfHeight + EPSILON;
+    // part of the line from a to b (0 - 1) which is inside, null if there is none
+    const getInside = (a, b) => {
+        const startsInside = isInside(a), endsInside = isInside(b);
+        if(startsInside && endsInside) return [0, 1];
+        const dx = b.x - a.x, dy = b.y - a.y, px = a.x - x, py = a.y - y;
+        let start = 0, end = 1;
+        if(isCircle){
+            const l = dx * dx + dy * dy, m = (px * dx + py * dy) / l, root = m * m - (px * px + py * py - halfWidth * halfWidth) / l;
+            if(!(root > 0)) return null;
+            start = Math.max(start, -m - Math.sqrt(root));
+            end = Math.min(end, -m + Math.sqrt(root));
+        }
+        else for(const [p, d, half] of [[px, dx, halfWidth], [py, dy, halfHeight]]){
+            if(d == 0){
+                if(Math.abs(p) > half + EPSILON) return null;
+                continue;
+            }
+            start = Math.max(start, (-Math.sign(d) * half - p) / d);
+            end = Math.min(end, (Math.sign(d) * half - p) / d);
+        }
+        if(startsInside) start = 0;
+        if(endsInside) end = 1;
+        return end > start ? [start, end] : null;
+    };
+    const at = (a, b, t) => t == 0 ? a : t == 1 ? b : new Point3D(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z));
+
+    const res = [];
+    let isCutting = false;      // true if the last point of res is the current position
+    const lift = () => {
+        if(isCutting) res.push(new Point3D(res[res.length - 1].x, res[res.length - 1].y, SAFE_HEIGHT));
+        isCutting = false;
+    };
+    const plunge = p => {
+        lift();
+        res.push(new Point3D(p.x, p.y, SAFE_HEIGHT), p);
+        isCutting = true;
+    };
+    path.forEach((b, i) => {
+        if(b.z > 0) return lift();
+        const a = path[i - 1];
+        if(!a || a.z > 0){
+            if(isInside(b)) plunge(b);
+            return;
+        }
+        const inside = getInside(a, b);
+        if(!inside) return lift();
+        if(!isCutting || inside[0] > 0) plunge(at(a, b, inside[0]));
+        res.push(at(a, b, inside[1]));
+        if(inside[1] < 1) lift();
+    });
+    lift();
+    return res;
+}
+
+// final steps for all generated paths
+function finishPath(path, tolerance, bounds){
+    path = optimizePath(path, tolerance);
+    return bounds ? clipPath(path, bounds) : path;
+}
+
 //returns an array of 3d points which are the 3d points which describe the 3d movement of the cnc
 async function createLinearPaths(createLinearPathCommand, workWidth, workHeight, workDepth, image, tools){   
     // the paths are always created in a box and start from front to back(y = 0 -> y = workHeight)

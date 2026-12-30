@@ -167,7 +167,34 @@ async function gpuFinished(){
     gl.deleteSync(sync);
 }
 
-// reads the first rows of an image. Returns 4 values per pixel, floats for float images and bytes otherwise
+// Four values of the first channel per pixel
+const PACK_FS = `
+uniform sampler2D uImage;
+void main(void){
+    ivec2 size = textureSize(uImage, 0);
+    int start = 4 * (PIXEL.y * ((size.x + 3) / 4) + PIXEL.x);
+    vec4 values;
+    for(int i = 0; i < 4; ++i){
+        int index = min(start + i, size.x * size.y - 1);
+        values[i] = texelFetch(uImage, ivec2(index % size.x, index / size.x), 0).r;
+    }
+    outCol = values;
+}`;
+
+// Reads the first channel of an image. Returns one value per pixel, floats for float images and bytes otherwise
+// Reading images with a single channel directly is very slow, as the graphics driver has to convert them to 4 channels
+async function readChannel(image, isFloat){
+    const count = image.cols * image.rows, cols = Math.ceil(image.cols / 4);
+    const packed = runPass(new GpuImage(cols, Math.ceil(count / 4 / cols), 4, isFloat), PACK_FS, {uImage: image});
+    try{
+        return (await readImage(packed, isFloat)).subarray(0, count);
+    }
+    finally{
+        packed.delete();
+    }
+}
+
+// Reads the first rows of an image with 4 channels. Returns 4 values per pixel, floats for float images and bytes otherwise
 async function readImage(image, isFloat, rows = image.rows){
     const data = isFloat ? new Float32Array(image.cols * rows * 4) : new Uint8Array(image.cols * rows * 4);
     const buffer = gl.createBuffer();
@@ -789,10 +816,9 @@ async function getContourMask(image, kernelSize, lowThreshold, highThreshold){
             [edges, next] = [next, edges];
         }
     } while(await imagesDiffer(edges, next, difference));
-    const pixels = await readImage(edges, false);
-    const mask = new Uint8Array(cols * rows);
+    const mask = await readChannel(edges, false);
     for(let i = 0; i < mask.length; ++i)
-        mask[i] = pixels[4 * i] > 191 ? 1 : 0;
+        mask[i] = mask[i] > 191 ? 1 : 0;
     difference.delete();
     edges.delete();
     next.delete();
@@ -805,27 +831,29 @@ async function getContourMask(image, kernelSize, lowThreshold, highThreshold){
 
 const REDUCE_LEVELS_FS = `
 uniform sampler2D uImage;
-uniform float uSteps;
+uniform sampler2D uLut;  // level of each grey value
 uniform int uStamp;     // stamps are mirrored and inverted
 void main(void){
     ivec2 p = PIXEL;
     if(uStamp == 1) p.x = textureSize(uImage, 0).x - 1 - p.x;
-    float v = floor(texelFetch(uImage, p, 0).r * uSteps + .5) / uSteps;
-    outCol = vec4(TO_BYTE(uStamp == 1 ? 1. - v : v));
+    float v = texelFetch(uLut, ivec2(int(texelFetch(uImage, p, 0).r * 255. + .5), 0), 0).r;
+    outCol = vec4(uStamp == 1 ? 1. - v : v);
 }`;
 
-function reduceLevels(image, levelCount, isStamp){
-    if(!(Number.isInteger(levelCount) && levelCount >= 2 && levelCount <= 256)) throw new Error("The level count has to be between 2 and 256.");
-    return runPass(new GpuImage(image.cols, image.rows, 1), REDUCE_LEVELS_FS, {uImage: image, uSteps: levelCount - 1, uStamp: isStamp ? 1 : 0});
+// levels are the grey values of the levels from 255 down to 0, thresholds the borders between them
+function reduceLevels(image, levels, thresholds, isStamp){
+    const values = Uint8Array.from({length: 256}, (_, v) => Math.round(levels[thresholds.filter(t => v <= t).length]));
+    const lut = new GpuImage(256, 1, 1);
+    gl.bindTexture(gl.TEXTURE_2D, lut.texture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RED, gl.UNSIGNED_BYTE, values);
+    const result = runPass(new GpuImage(image.cols, image.rows, 1), REDUCE_LEVELS_FS, {uImage: image, uLut: lut, uStamp: isStamp ? 1 : 0});
+    lut.delete();
+    return result;
 }
 
 // one byte per pixel
-async function readGreyImage(image){
-    const pixels = await readImage(image, false);
-    const res = new Uint8Array(image.cols * image.rows);
-    for(let i = 0; i < res.length; ++i)
-        res[i] = pixels[4 * i];
-    return res;
+function readGreyImage(image){
+    return readChannel(image, false);
 }
 
 // stores 4 values per segment (x and y of start and end)
@@ -845,7 +873,7 @@ uniform sampler2D uSeeds;       // index of the closest seed, -1 if there is non
 uniform sampler2D uSegments;
 uniform int uUseSegments;       // seeds are either indices of segments or pixel indices
 uniform int uStep;
-uniform int uWriteDistance;
+uniform float uScale;           // the distance times this is written if it is not 0, otherwise the seed
 float distanceTo(float seed){
     int i = int(seed);
     vec2 p = vec2(PIXEL);
@@ -872,28 +900,26 @@ void main(void){
             if(d < bestDist) best = seed, bestDist = d;
         }
     }
-    outCol = vec4(uWriteDistance == 1 ? bestDist : best);
+    outCol = vec4(uScale > 0. ? bestDist * uScale : best);
 }`;
 
-// Calculates the distance to the closest seed in pixels for all pixels.
+// Calculates the distance to the closest seed in pixels times scale for all pixels.
+// Distances above maxDistance (in pixels) can be too large, limiting it needs less passes
 // If segments are given (4 values each, in pixels) seedData contains segment indices, else pixel indices, -1 for no seed
-async function getDistances(seedData, cols, rows, segments){
+async function getDistances(seedData, cols, rows, segments, scale, maxDistance = Infinity){
     let seeds = new GpuImage(cols, rows, 1, true), next = new GpuImage(cols, rows, 1, true);
     gl.bindTexture(gl.TEXTURE_2D, seeds.texture);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, cols, rows, gl.RED, gl.FLOAT, seedData);
     const segmentImage = segments ? createSegmentImage(segments) : null;
     const steps = [1];
-    for(let step = 2 ** Math.ceil(Math.log2(Math.max(cols, rows))) / 2; step >= 1; step /= 2) steps.push(step);
+    for(let step = 2 ** Math.ceil(Math.log2(Math.min(2 * maxDistance + 4, Math.max(cols, rows)))) / 2; step >= 1; step /= 2) steps.push(step);
     steps.push(2, 1);   // removes most of the remaining errors
     steps.forEach((step, i) => {
         runPass(next, FLOOD_FS, {uSeeds: seeds, uSegments: segmentImage || seeds, uUseSegments: segments ? 1 : 0, uStep: step,
-            uWriteDistance: i == steps.length - 1 ? 1 : 0});
+            uScale: i == steps.length - 1 ? scale : 0});
         [seeds, next] = [next, seeds];
     });
-    const pixels = await readImage(seeds, true);
-    const distances = new Float32Array(cols * rows);
-    for(let i = 0; i < distances.length; ++i)
-        distances[i] = pixels[4 * i];
+    const distances = await readChannel(seeds, true);
     seeds.delete();
     next.delete();
     if(segmentImage) segmentImage.delete();

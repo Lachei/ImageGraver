@@ -3,7 +3,7 @@ let imageLoad = new Image();
 let commandsQueue = [{ "type": "cmdInputImage", "id": 0, "error": "" , "_changed": true, "conversionType": new Selectable(["2Gray", "NN Depth"])}];
 let activeCommand = 0;
 let commandIdCount = 1;
-let stepHints = { "kernelSize": "2", "space": "0.05", "tolerance": "0.01" };
+let stepHints = { "kernelSize": "2", "space": "0.05", "tolerance": "0.01", "boundsWidth": "any", "boundsHeight": "any", "boundsDiameter": "any" };
 let reservedCommandFields = ["type", "error", "id", "imageCache", "imageSliced", "done", "processing"];
 
 let inputFile = document.getElementById('fileInput');
@@ -155,6 +155,8 @@ function inputCombo(id, elements, selected){
 
 // settings which have no effect for the current type
 function isHiddenSetting(command, key) {
+    if (key == "boundsWidth" || key == "boundsHeight") return command.outputBounds.selected != "Quad";
+    if (key == "boundsDiameter") return command.outputBounds.selected != "Circle";
     if (command.type != "cmdCreateContourGcode") return false;
     let type = command.contourType.selected;
     if (key == "space") return type != "Engrave Stamp";
@@ -204,7 +206,7 @@ function updateInspector() {
     if(curCommand.type == "cmdCreateGcode" || curCommand.type == "cmdCreateContourGcode"){    //adding the safe gcode button
         inspectorDiv.innerHTML += '<hr class = "dashed"><p>Downlaod:</p><input type = "text" id = "filename" value = "filename.gcode"><button tpye = "button" id = "downloadGcodeButton">Download GCode</button>';
         if(curCommand._points3d)
-            inspectorDiv.innerHTML += '<p>Path points: ' + curCommand._points3d.length + ' (' + curCommand._pointCount + ' before optimization)</p>';
+            inspectorDiv.innerHTML += '<p>Path points: ' + curCommand._points3d.length + ' (' + curCommand._pointCount + ' before optimization' + (curCommand.outputBounds.selected == "None" ? '' : ' and output bounds') + ')</p>';
         if(curCommand._toolSections && curCommand._toolSections.length > 1)
             inspectorDiv.innerHTML += '<p>One file per tool change, run them in this order:<br>' + curCommand._toolSections.map((s, i) => (i + 1) + '. ' + s.tool.name).join('<br>') + '</p>';
         if(curCommand._svg)
@@ -396,6 +398,7 @@ async function executeCommand(command, image){
             const {width, height} = getWorkSize(image);
             const createPath = {"Linear": createLinearPaths, "Circular": createCircularPath, "Contour": createContourPath}[command.pathType.selected];
             if(!createPath) throw new Error("Unkown path type " + command.pathType.selected);
+            const bounds = getOutputBounds(command, width, height);
             console.time('Path creation');
             try{
                 command._points3d = await createPath(command, width, height, +engraveDepth.value, image, tools);
@@ -404,7 +407,8 @@ async function executeCommand(command, image){
                 console.timeEnd('Path creation');
             }
             command._pointCount = command._points3d.length;
-            command._points3d = optimizePath(command._points3d, command.tolerance);
+            command._points3d = finishPath(command._points3d, command.tolerance, bounds);
+            if(!command._points3d.length) throw new Error(EMPTY_BOUNDS_ERROR);
             command._pathBuffers = getGlBuffersPath(command._points3d);
             command.imageCache = image;     //the image is shared with the previous command
             command.imageSliced = drawPathOnImage(image, command._pathBuffers, width, height);
@@ -419,17 +423,22 @@ async function executeCommand(command, image){
     return command.imageCache || image;
 }
 
+const EMPTY_BOUNDS_ERROR = "There is nothing to cut inside of the output bounds.";
+
 async function createContourGcode(command, image){
     const isStamp = command.contourType.selected == "Engrave Stamp";
-    const reduced = reduceLevels(image, command.levelCount, isStamp);
     const {width, height} = getWorkSize(image);
+    const bounds = getOutputBounds(command, width, height);
     const grey = await readGreyImage(image);
     const result = await createContourPaths(command, width, height, +engraveDepth.value, grey, image.cols, image.rows, tools);
+    const reduced = reduceLevels(image, result.levels, result.thresholds, isStamp);
     command._pointCount = result.sections.reduce((n, s) => n + s.points.length, 0);
-    for(const section of result.sections) section.points = optimizePath(section.points, command.tolerance);
-    command._toolSections = result.sections;
-    command._points3d = result.sections.flatMap(s => s.points);
-    command._svg = getSvgString(result.outlines, width, height);
+    for(const section of result.sections) section.points = finishPath(section.points, command.tolerance, bounds);
+    const sections = result.sections.filter(s => s.points.length);
+    if(!sections.length) throw new Error(EMPTY_BOUNDS_ERROR);
+    command._toolSections = sections;
+    command._points3d = sections.flatMap(s => s.points);
+    command._svg = getSvgString(result.outlines, result.levels, width, height);
     command._meshBuffers = getGlBuffersMesh(result.mesh);
     command._pathBuffers = getGlBuffersPath(command._points3d);
     command.imageCache = reduced;
@@ -566,6 +575,16 @@ function updateCommandView() {
     //console.log(commandsQueue);
 }
 
+// settings to limit the gcode to a shape in the center of the workpiece, starting with the size of the workpiece
+function addBoundsSettings(command) {
+    let image = commandsQueue[commandsQueue.length - 1].imageCache;
+    let {width, height} = image ? getWorkSize(image) : {width: 100, height: 100};
+    command.outputBounds = new Selectable(["None", "Quad", "Circle"]);
+    command.boundsWidth = +width.toFixed(2);
+    command.boundsHeight = +height.toFixed(2);
+    command.boundsDiameter = +Math.min(width, height).toFixed(2);
+}
+
 function addCommand(type) {
     if(commandsExecuted) return;
     let obj = new Object();
@@ -599,6 +618,7 @@ function addCommand(type) {
             obj.overlap = 80;
             obj.stepdown = +engraveDepth.value;
             obj.tolerance = .01;
+            addBoundsSettings(obj);
             break;
         case "cmdCreateContourGcode":
             obj.contourType = new Selectable(["Pocket", "Engrave", "Engrave Stamp"]);
@@ -610,6 +630,7 @@ function addCommand(type) {
             obj.stepdown = +engraveDepth.value;
             obj.space = .2;
             obj.tolerance = .01;
+            addBoundsSettings(obj);
             break;
     }
 
