@@ -1,7 +1,7 @@
 let imageLoaded = false;
 let imageLoad = new Image();
 let commandsQueue = [{ "type": "cmdInputImage", "id": 0, "error": "" , "_changed": true, "conversionType": new Selectable(["2Gray", "NN Depth"])}];
-let activeCommand = -1;
+let activeCommand = 0;
 let commandIdCount = 1;
 let stepHints = { "kernelSize": "2", "space": "0.05", "tolerance": "0.01" };
 let reservedCommandFields = ["type", "error", "id", "imageCache", "imageSliced", "done", "processing"];

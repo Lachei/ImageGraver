@@ -769,21 +769,24 @@ const toClosedPaths = lines => lines.map(line => ({points: simplify(line, PATH_T
 // Creates the paths to remove all material from the area in which floor is positive (the flat area at the bottom of a layer).
 // The contour tool is only used where the clear tool does not fit.
 // contourRadius is the radius of the contour tool at the floor, 0 for v-bits.
-async function addClearPaths(paths, field, floor, border, tools, contourRadius, contourLineDistance, skipClearOutline, startDepth, endDepth){
+// allowance is the width of the strip along the border which the clear tool leaves for the contour pass
+async function addClearPaths(paths, field, floor, border, tools, contourRadius, contourLineDistance, allowance, startDepth, endDepth){
     const {contourTool, clearTool, clearLineDistance} = tools;
     if(!clearTool) return;  // clearing is disabled
     const clearRadius = clearTool.diameter / 2, tolerance = field.cell;
     // border limits the tool center to the workpiece, it is negative at the border of the field
-    const centers = floor.map((d, i) => Math.min(d - clearRadius, border[i]));
+    const centers = floor.map((d, i) => Math.min(d - clearRadius - allowance, border[i]));
     paths.add(clearTool, field.getZigZag(centers, centers, clearLineDistance), startDepth, endDepth);
-    if(!skipClearOutline) paths.add(clearTool, field.getClosedPaths(centers), startDepth, endDepth);
+    paths.add(clearTool, field.getClosedPaths(centers), startDepth, endDepth);
     if(contourTool === clearTool) return;
 
     const clearDist = await field.distanceTo(i => centers[i] >= 0);
     const contourCenters = floor.map((d, i) => Math.min(d - contourRadius, border[i]));
     // the contour pass itself also clears the area next to the contour
     const contourDist = contourRadius > 0 ? await field.distanceTo(i => contourCenters[i] < 0) : null;
-    const isLeft = i => contourCenters[i] > tolerance && clearDist[i] > clearRadius + tolerance && (!contourDist || contourDist[i] > contourRadius + tolerance);
+    // in pockets even tiny remains would stay as pins
+    const margin = contourRadius > 0 ? 0 : tolerance;
+    const isLeft = i => contourCenters[i] > tolerance && clearDist[i] > clearRadius + margin && (!contourDist || contourDist[i] > contourRadius);
     const leftDist = await field.distanceTo(isLeft);
     const reach = Math.max(contourRadius, contourLineDistance / 2) + tolerance;
     const left = contourCenters.map((d, i) => Math.min(d, reach - leftDist[i]));
@@ -823,6 +826,9 @@ async function createContourPaths(command, width, height, depth, grey, cols, row
     const contourRadius = isPocket ? contourTool.diameter / 2 : 0;
     // lines of the v-bit on flat areas leave ridges with a height of .1 mm
     const contourLineDistance = isPocket ? contourTool.diameter * command.clearOverlap / 100 : Math.max(.1, .2 * slope);
+    // Clearing of pockets stops 1/3 of the tool diameter before the border, the rest is removed by the contour pass.
+    // The strip can not be wider than what the contour tool removes in a single pass
+    const allowance = isPocket ? Math.min(clearTool.diameter / 3, .9 * contourTool.diameter) : 0;
     const toolSettings = {contourTool, clearTool, clearLineDistance};
 
     const cell = Math.max(Math.min(width / cols, height / rows, (clearTool || contourTool).diameter / 10, contourTool.diameter / 10, .1), Math.sqrt(width * height / MAX_FIELD_CELLS), width / 4000, height / 4000);
@@ -862,7 +868,7 @@ async function createContourPaths(command, width, height, depth, grey, cols, row
         let startDepth = 0;
         for(let i = layerCount - 1; i >= 0; --i){
             const endDepth = -stampDepth - layers[i].top;
-            await addClearPaths(paths, field, layers[i].dist.map(d => -d), border, toolSettings, 0, contourLineDistance, false, startDepth, endDepth);
+            await addClearPaths(paths, field, layers[i].dist.map(d => -d), border, toolSettings, 0, contourLineDistance, 0, startDepth, endDepth);
             paths.add(contourTool, toClosedPaths(layers[i].lines), startDepth, endDepth);
             startDepth = endDepth;
         }
@@ -870,7 +876,7 @@ async function createContourPaths(command, width, height, depth, grey, cols, row
     else{
         for(const layer of layers){
             const floor = isPocket ? layer.dist : layer.dist.map(d => d - layer.wallWidth);
-            await addClearPaths(paths, field, floor, border, toolSettings, contourRadius, contourLineDistance, contourTool === clearTool, layer.top, layer.bottom);
+            await addClearPaths(paths, field, floor, border, toolSettings, contourRadius, contourLineDistance, allowance, layer.top, layer.bottom);
             let contours;
             if(isPocket) contours = field.getClosedPaths(layer.dist.map(d => d - contourRadius));
             else contours = layer.carve.map(line => ({points: simplify(removeDetours(line, PATH_TOLERANCE).map(p => new Point3D(p.x, p.y, layer.top - p.radius / slope)), PATH_TOLERANCE, true), closed: true}));
