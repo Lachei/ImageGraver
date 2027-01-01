@@ -288,6 +288,7 @@ function copyImage(image){
 // averages all source pixels covered by a destination pixel
 const RESIZE_AREA_FS = `
 uniform sampler2D uImage;
+uniform int uFloatResult;
 uniform vec2 uScale;
 void main(void){
     ivec2 size = textureSize(uImage, 0);
@@ -305,7 +306,8 @@ void main(void){
             weightSum += w;
         }
     }
-    outCol = TO_BYTE(sum / weightSum);
+    sum /= weightSum;
+    outCol = uFloatResult == 1 ? sum : TO_BYTE(sum);
 }`;
 
 const RESIZE_LINEAR_FS = `
@@ -322,10 +324,10 @@ void main(void){
     outCol = TO_BYTE(res);
 }`;
 
-function resizeImage(image, scaleFactor){
-    const result = new GpuImage(image.cols * scaleFactor, image.rows * scaleFactor, image.channels);
+function resizeImage(image, scaleFactor, floatResult = false){
+    const result = new GpuImage(image.cols * scaleFactor, image.rows * scaleFactor, image.channels, floatResult);
     const scale = [image.cols / result.cols, image.rows / result.rows];
-    return runPass(result, scaleFactor > 1 ? RESIZE_LINEAR_FS : RESIZE_AREA_FS, {uImage: image, uScale: scale});
+    return runPass(result, scaleFactor > 1 ? RESIZE_LINEAR_FS : RESIZE_AREA_FS, {uImage: image, uScale: scale, uFloatResult: floatResult ? 1 : 0});
 }
 
 // fixed point conversion with the bt.601 weights
@@ -606,13 +608,8 @@ function drawPathOnImage(image, pathBuffers, width, height, isContour = false){
     return result;
 }
 
-// Calculates how deep the tool can go at a path point without cutting into the relief anywhere below the tool
-const TOOL_DEPTH_FS = `
-uniform sampler2D uImage;
-uniform sampler2D uPoints;      // xy: closest pixel, zw: offset from this pixel
-uniform vec2 uPixelSize;        // in mm
-uniform ivec2 uExpansion;       // tool radius in pixels
-uniform float uToolRadius;
+// tool surface and depth of the relief, used by all shaders calculating tool depths
+const TOOL_SHAPE = `uniform float uToolRadius;
 uniform float uSlope;           // rise of the tool surface per mm distance to the center (V-Bit)
 uniform int uBall;              // 1 if the tool tip is a half sphere
 uniform float uDepth;
@@ -623,7 +620,15 @@ float depthAt(ivec2 p){
 float toolHeight(float dist){
     if(uBall == 1) return uToolRadius - sqrt(max(uToolRadius * uToolRadius - dist * dist, 0.));
     return dist * uSlope;
-}
+}`;
+
+// Calculates how deep the tool can go at a path point without cutting into the relief anywhere below the tool
+const TOOL_DEPTH_FS = `
+uniform sampler2D uImage;
+uniform sampler2D uPoints;      // xy: closest pixel, zw: offset from this pixel
+uniform vec2 uPixelSize;        // in mm
+uniform ivec2 uExpansion;       // tool radius in pixels
+${TOOL_SHAPE}
 void main(void){
     ivec2 maxPos = textureSize(uImage, 0) - 1;
     vec4 point = texelFetch(uPoints, PIXEL, 0);
@@ -706,123 +711,140 @@ function getToolDepths(image, points, pixelSize, toolRadius, expansion, slope, i
 }
 
 // ----------------------------------------------------------------------------------------
-// contour detection (difference of gaussians followed by a canny edge detector)
+// valley detection, see createContourPath in Paths.js
 // ----------------------------------------------------------------------------------------
 
-const GAUSSIAN_DIFFERENCE_FS = `
-uniform sampler2D uSmall;
-uniform sampler2D uLarge;
-void main(void){
-    // rounding down, the thresholds of the edge detection are tuned for this
-    float diff = max(texelFetch(uLarge, PIXEL, 0).r - texelFetch(uSmall, PIXEL, 0).r, 0.);
-    outCol = vec4(floor(diff * 255. + 1e-3) / 255.);
-}`;
-
-// sobel gradient in pixel values (0 - 255), blue contains the magnitude
-const GRADIENT_FS = `
+// Depth a tool can reach at every pixel
+const TOOL_SURFACE_FS = `
 uniform sampler2D uImage;
-float at(int x, int y){
-    ivec2 p = clamp(PIXEL + ivec2(x, y), ivec2(0), textureSize(uImage, 0) - 1);
-    return floor(texelFetch(uImage, p, 0).r * 255. + .5);
-}
+uniform vec2 uPixelSize;        // in mm
+uniform ivec2 uExpansion;       // tool radius in pixels
+${TOOL_SHAPE}
 void main(void){
-    float dx = at(1, -1) + 2. * at(1, 0) + at(1, 1) - at(-1, -1) - 2. * at(-1, 0) - at(-1, 1);
-    float dy = at(-1, 1) + 2. * at(0, 1) + at(1, 1) - at(-1, -1) - 2. * at(0, -1) - at(1, -1);
-    outCol = vec4(dx, dy, abs(dx) + abs(dy), 0);
-}`;
-
-// only keeps local maxima along the gradient. 1 for strong edges, .5 for weak edges
-const EDGE_FS = `
-uniform sampler2D uGradient;
-uniform float uLow;
-uniform float uHigh;
-float mag(ivec2 p){
-    if(any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, textureSize(uGradient, 0)))) return 0.;
-    return texelFetch(uGradient, p, 0).b;
-}
-void main(void){
-    ivec2 p = PIXEL;
-    vec3 g = texelFetch(uGradient, p, 0).rgb;
-    outCol = vec4(0);
-    if(g.z <= uLow) return;
-    int x = int(abs(g.x)), y = int(abs(g.y)) << 15;
-    int tan22 = x * 13573;              // tan(22.5 deg) in fixed point
-    int tan67 = tan22 + (x << 16);
-    bool isMax;
-    if(y < tan22) isMax = g.z > mag(p - ivec2(1, 0)) && g.z >= mag(p + ivec2(1, 0));
-    else if(y > tan67) isMax = g.z > mag(p - ivec2(0, 1)) && g.z >= mag(p + ivec2(0, 1));
-    else{
-        int s = (g.x < 0.) != (g.y < 0.) ? -1 : 1;
-        isMax = g.z > mag(p - ivec2(s, 1)) && g.z > mag(p + ivec2(s, 1));
-    }
-    if(isMax) outCol = vec4(g.z > uHigh ? 1. : .5);
-}`;
-
-// weak edges connected to strong edges become strong edges
-const EDGE_GROW_FS = `
-uniform sampler2D uEdges;
-void main(void){
-    ivec2 maxPos = textureSize(uEdges, 0) - 1;
-    float e = texelFetch(uEdges, PIXEL, 0).r;
-    if(e > .25 && e < .75)
-        for(int y = -1; y <= 1; ++y)
-            for(int x = -1; x <= 1; ++x)
-                if(texelFetch(uEdges, clamp(PIXEL + ivec2(x, y), ivec2(0), maxPos), 0).r > .75) e = 1.;
-    outCol = vec4(e);
-}`;
-
-const CHANGED_FS = `
-uniform sampler2D uA;
-uniform sampler2D uB;
-void main(void){
-    if(texelFetch(uA, PIXEL, 0).r == texelFetch(uB, PIXEL, 0).r) discard;
-    outCol = vec4(1);
-}`;
-
-async function imagesDiffer(a, b, scratch){
-    const query = gl.createQuery();
-    gl.beginQuery(gl.ANY_SAMPLES_PASSED, query);
-    runPass(scratch, CHANGED_FS, {uA: a, uB: b});
-    gl.endQuery(gl.ANY_SAMPLES_PASSED);
-    await gpuFinished();
-    while(!gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE)){
-        await new Promise(resolve => setTimeout(resolve, 0));
-        checkContext();
-    }
-    const differ = gl.getQueryParameter(query, gl.QUERY_RESULT);
-    gl.deleteQuery(query);
-    return !!differ;
-}
-
-// kernelSize is the size of the smaller gaussian. Returns a Uint8Array with 1 for all edge pixels
-async function getContourMask(image, kernelSize, lowThreshold, highThreshold){
-    const cols = image.cols, rows = image.rows;
-    // the paths always work on the first channel
-    const height = image.channels == 1 ? image : runPass(new GpuImage(cols, rows, 1), COPY_FS, {uImage: image});
-    const small = gaussianBlur(height, kernelSize, true);
-    const large = gaussianBlur(height, 2 * kernelSize + 1, true);
-    const difference = runPass(new GpuImage(cols, rows, 1), GAUSSIAN_DIFFERENCE_FS, {uSmall: small, uLarge: large});
-    small.delete();
-    large.delete();
-    if(height !== image) height.delete();
-    await gpuFinished();
-    const gradient = runPass(new GpuImage(cols, rows, 4, true), GRADIENT_FS, {uImage: difference});
-    let edges = runPass(new GpuImage(cols, rows, 1), EDGE_FS, {uGradient: gradient, uLow: lowThreshold, uHigh: highThreshold});
-    gradient.delete();
-    let next = new GpuImage(cols, rows, 1);
-    do{
-        for(let i = 0; i < 32; ++i){
-            runPass(next, EDGE_GROW_FS, {uEdges: edges});
-            [edges, next] = [next, edges];
+    ivec2 start = max(PIXEL - uExpansion, ivec2(0));
+    ivec2 end = min(PIXEL + uExpansion, textureSize(uImage, 0) - 1);
+    float depth = depthAt(PIXEL);
+    for(int y = start.y; y <= end.y; ++y){
+        for(int x = start.x; x <= end.x; ++x){
+            float dist = length(vec2(ivec2(x, y) - PIXEL) * uPixelSize);
+            if(dist > uToolRadius) continue;
+            depth = max(depth, depthAt(ivec2(x, y)) - toolHeight(dist));
         }
-    } while(await imagesDiffer(edges, next, difference));
-    const mask = await readChannel(edges, false);
-    for(let i = 0; i < mask.length; ++i)
-        mask[i] = mask[i] > 191 ? 1 : 0;
-    difference.delete();
-    edges.delete();
-    next.delete();
-    return mask;
+    }
+    outCol = vec4(depth);
+}`;
+
+// Average of the relief and the depth a cone can reach (which can be a smaller image). Narrow valleys are only visible in the
+// relief, the center of valleys with a flat bottom only in the reachable depth
+const VALLEY_SURFACE_FS = `
+uniform sampler2D uRelief;
+uniform sampler2D uReachable;
+uniform float uDepth;
+// cubic b-spline, linear interpolation would create edges which look like valleys
+vec4 getWeights(float t){
+    float s = 1. - t;
+    return vec4(s * s * s, 4. - 6. * t * t + 3. * t * t * t, 4. - 6. * s * s + 3. * s * s * s, t * t * t) / 6.;
+}
+void main(void){
+    ivec2 size = textureSize(uReachable, 0);
+    vec2 pos = gl_FragCoord.xy * vec2(size) / vec2(textureSize(uRelief, 0)) - .5;
+    ivec2 p = ivec2(floor(pos));
+    vec4 wx = getWeights(pos.x - floor(pos.x)), wy = getWeights(pos.y - floor(pos.y));
+    float reachable = 0.;
+    for(int y = 0; y < 4; ++y)
+        for(int x = 0; x < 4; ++x)
+            reachable += wx[x] * wy[y] * texelFetch(uReachable, clamp(p + ivec2(x, y) - 1, ivec2(0), size - 1), 0).r;
+    outCol = vec4(.5 * (reachable + (texelFetch(uRelief, PIXEL, 0).r - 1.) * uDepth));
+}`;
+
+// The bottom line of a valley is where the slope across the valley changes its sign.
+// Returns the direction across the valley (xy, 0 if there is no valley), the slope in this direction (z) and the rating of the
+// valley (w): curvature * (1 - slope along the valley), thus shallow valleys on flat areas are rated higher than creases running
+// down the sides of the relief. A curvature of 1 is a valley with the reference radius, see getValleys
+const VALLEY_FS = `
+uniform sampler2D uSurface;
+uniform float uReference;       // reference radius in pixels
+uniform float uRadius;          // radius of the smallest valleys in pixels
+uniform float uPixelSize;       // in mm
+uniform float uMinHeight;       // valleys with lower sides are only caused by the limited amount of grey values
+float at(ivec2 p){
+    return texelFetch(uSurface, clamp(p, ivec2(0), textureSize(uSurface, 0) - 1), 0).r;
+}
+float sampleAt(vec2 pos){
+    ivec2 p = ivec2(floor(pos));
+    vec2 t = pos - floor(pos);
+    return mix(mix(at(p), at(p + ivec2(1, 0)), t.x), mix(at(p + ivec2(0, 1)), at(p + 1), t.x), t.y);
+}
+void main(void){
+    ivec2 p = PIXEL, dx = ivec2(1, 0), dy = ivec2(0, 1);
+    float center = at(p);
+    vec2 gradient = .5 * vec2(at(p + dx) - at(p - dx), at(p + dy) - at(p - dy));
+    float xx = at(p + dx) + at(p - dx) - 2. * center;
+    float yy = at(p + dy) + at(p - dy) - 2. * center;
+    float xy = .25 * (at(p + 1) + at(p - 1) - at(p + dx - dy) - at(p - dx + dy));
+    // direction of the largest curvature
+    float d = .5 * (xx - yy), root = sqrt(d * d + xy * xy);
+    outCol = vec4(0);
+    float curvature = .5 * (xx + yy) + root;
+    if(curvature <= 1e-6) return;
+    vec2 dir = d >= 0. ? vec2(d + root, xy) : vec2(xy, root - d);
+    dir = root > 0. ? normalize(dir) : vec2(1, 0);
+    // round ends of valleys and other bowls: the height lines are large arcs, there is no distinct bottom line
+    float slope = abs(dot(gradient, vec2(-dir.y, dir.x)));
+    if(slope > uRadius * curvature) return;
+    vec2 sides = vec2(center);
+    for(float dist = 1.; dist < 2. * uReference + 1.; dist = max(dist + 1., dist * 1.2))
+        sides = max(sides, vec2(sampleAt(vec2(p) + dist * dir), sampleAt(vec2(p) - dist * dir)));
+    if(min(sides.x, sides.y) - center < uMinHeight) return;
+    float rating = curvature * uReference / uPixelSize * max(1. - slope / uPixelSize, 0.);
+    outCol = vec4(dir, dot(gradient, dir), rating);
+}`;
+
+// Searches the valleys independent of the used tool. radius is the size of the valleys (in mm), searches contains for each search
+// the size of the smallest valleys relative to it (detail, 0 - 1) and the min height of their sides in grey values (minHeight)
+// The search is done on a smaller image if the valleys cover many pixels. Yields for each search the size of this image and the
+// result of VALLEY_FS for all of its pixels
+async function* getValleys(image, workWidth, workHeight, workDepth, radius, searches){
+    const MAX_RADIUS = 8, MAX_PIXELS = 4e6;
+    const CONE_SLOPE = 1 / Math.tan(15 / 180 * Math.PI);    // cone with an angle of 30 degrees
+    const resize = size => {
+        const scale = Math.min(1, MAX_RADIUS / (size * image.cols / workWidth), Math.sqrt(MAX_PIXELS / (image.cols * image.rows)));
+        return resizeImage(image, Math.max(scale, Math.min(1, 4 / Math.min(image.cols, image.rows))), true);
+    };
+    const smooth = (input, size) => {
+        const pixels = size * input.cols / workWidth;     // no smoothing for details smaller than a pixel
+        const result = gaussianBlur(input, 2 * Math.max(pixels < .99 ? 0 : 1, Math.round(.6 * pixels)) + 1, true);
+        input.delete();
+        return result;
+    };
+    const coarse = resize(radius);
+    const pixelSize = [workWidth / coarse.cols, workHeight / coarse.rows];
+    const reachable = smooth(runPass(new GpuImage(coarse.cols, coarse.rows, 1, true), TOOL_SURFACE_FS, {uImage: coarse,
+        uPixelSize: pixelSize, uExpansion: pixelSize.map(s => Math.ceil(radius / s)), uToolRadius: radius, uSlope: CONE_SLOPE,
+        uBall: 0, uDepth: workDepth}), radius);
+    coarse.delete();
+    try{
+        for(const {detail, minHeight} of searches){
+            const relief = smooth(resize(radius * detail), radius * detail);
+            const {cols, rows} = relief, cell = workWidth / cols;
+            const surface = runPass(new GpuImage(cols, rows, 1, true), VALLEY_SURFACE_FS, {uRelief: relief, uReachable: reachable, uDepth: workDepth});
+            relief.delete();
+            const valleys = runPass(new GpuImage(cols, rows, 4, true), VALLEY_FS, {uSurface: surface, uReference: radius / cell,
+                uRadius: Math.max(1, radius * detail / cell), uPixelSize: cell, uMinHeight: minHeight * workDepth / 255});
+            surface.delete();
+            let data;
+            try{
+                data = await readImage(valleys, true);
+            }
+            finally{
+                valleys.delete();
+            }
+            yield {cols: cols, rows: rows, data: data};
+        }
+    }
+    finally{
+        reachable.delete();
+    }
 }
 
 // ----------------------------------------------------------------------------------------

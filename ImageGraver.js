@@ -4,6 +4,8 @@ let commandsQueue = [{ "type": "cmdInputImage", "id": 0, "error": "" , "_changed
 let activeCommand = 0;
 let commandIdCount = 1;
 let stepHints = { "kernelSize": "2", "space": "0.05", "tolerance": "0.01", "boundsWidth": "any", "boundsHeight": "any", "boundsDiameter": "any" };
+// number settings shown as slider: [min, max, step]
+let sliderRanges = { "valley": [.05, 3, .05], "sensitivity": [0, 2, .05] };
 let reservedCommandFields = ["type", "error", "id", "imageCache", "imageSliced", "done", "processing"];
 
 let inputFile = document.getElementById('fileInput');
@@ -129,6 +131,13 @@ function inputNumberString(id, value, step) {
     return str;
 }
 
+function inputSliderString(id, value, [min, max, step]) {
+    let str = '<input type = "range" id = "' + id + '" name = "' + id + '" min = "' + min + '" max = "' + max + '" step = "' + step + '" value = "' + value + '"';
+    str += ' oninput = "this.nextElementSibling.firstElementChild.textContent = this.value">';
+    str += '<label for="' + id + '">' + id + ': <span>' + value + '</span></label><br>';
+    return str;
+}
+
 function inputTextString(id) {
     let str = '<input type = "number" id= "' + id + '" name = "' + id + '>';
     str += '<label for="' + id + '">' + id + '</label>';
@@ -157,6 +166,7 @@ function inputCombo(id, elements, selected){
 function isHiddenSetting(command, key) {
     if (key == "boundsWidth" || key == "boundsHeight") return command.outputBounds.selected != "Quad";
     if (key == "boundsDiameter") return command.outputBounds.selected != "Circle";
+    if (key == "valley" || key == "sensitivity") return command.pathType.selected != "Contour";
     if (command.type != "cmdCreateContourGcode") return false;
     let type = command.contourType.selected;
     if (key == "space") return type != "Engrave Stamp";
@@ -184,6 +194,10 @@ function updateInspector() {
                 inspectorDiv.innerHTML += inputBoolString(k, curCommand[k]);
                 break;
             case "number":
+                if (sliderRanges[k]) {
+                    inspectorDiv.innerHTML += inputSliderString(k, curCommand[k], sliderRanges[k]);
+                    break;
+                }
                 let step = "1";
                 if (stepHints[k]) step = stepHints[k];
                 inspectorDiv.innerHTML += inputNumberString(k, String(curCommand[k]), step);
@@ -616,6 +630,8 @@ function addCommand(type) {
             obj.ellipsis = 0;
             obj.curveResolution = 100;
             obj.overlap = 80;
+            obj.valley = .4;    //min rating of the valleys for the contour path
+            obj.sensitivity = .25;   //0: only large valleys, 1: small details, 2: everything including noise
             obj.stepdown = +engraveDepth.value;
             obj.tolerance = .01;
             addBoundsSettings(obj);
