@@ -3,25 +3,53 @@ let newToolName = document.getElementById('newToolName');
 let newToolType = document.getElementById('newToolType');
 let newToolWidth = document.getElementById('newToolWidth');
 let newToolAngle = document.getElementById('newToolAngle');
-let tools = [{}, {}, {}];
-
-//adding default tools
-tools[0].name = "Ball_3mm";
-tools[0].type = "Ball";
-tools[0].diameter = 3;
-tools[1].name = "Endmill_4mm";
-tools[1].type = "Endmill";
-tools[1].diameter = 4;
-tools[2].name = "V-Bit_30deg";
-tools[2].type = "V-Bit";
-tools[2].diameter = 4;
-tools[2].angle = 30;
+let tools = [
+	{
+		name : "Ball_3mm",
+		type : "Ball",
+		diameter : 3
+	}, 
+	{
+		name : "Endmill_2mm",
+		type : "Endmill",
+		diameter : 2
+	}, 
+	{
+		name : "Endmill_3mm",
+		type : "Endmill",
+		diameter : 3
+	}, 
+	{
+		name : "Endmill_4mm",
+		type : "Endmill",
+		diameter : 4
+	}, 
+	{
+		name : "Endmill_5mm",
+		type : "Endmill",
+		diameter : 5
+	}, 
+	{
+		name : "V-Bit_30deg",
+		type : "V-Bit",
+		diameter : 4,
+		angle : 30
+	}, 
+	{
+		name : "V-Bit_90deg",
+		type : "V-Bit",
+		diameter : 6,
+		angle : 90
+	}, 
+];
 
 //loading stored tools
 try{
     let list = JSON.parse(localStorage.Tools);
     if(list instanceof Array){
-        tools.push(...list);
+	for (tool of list)
+		if (!tools.find(t => t.name == tool.name))
+			tools.push(tool);
     }
 }
 catch(e){
@@ -58,9 +86,11 @@ function updateToolsDiv(){
     }
 }
 
-function getToolSelector(label, selected, id = "tool"){
+// type limits the selection to the tools of this type
+function getToolSelector(label, selected, id = "tool", type = null){
     let returnString = '<select name = "' + id + '" id = "' + id + '">';
     for(const tool of tools){
+        if(type && tool.type != type) continue;
         let selectedString = '';
         if(tool.name == selected) selectedString = ' selected="selected" ';
         returnString += '<option value = "' + tool.name + '"' + selectedString + '>' + tool.name + '</option>';

@@ -1,4 +1,4 @@
-// Path creation for the "Create Contour Gcode" command
+// Path creation for the "Gcode Pocket" and "Gcode Engrave" commands
 // 1. the grey image is reduced to a few levels (for pockets at the average height of their pixels), the borders between the levels are converted to vector outlines (lines and
 //    bezier curves as in an svg)
 // 2. a multi level mesh is created from the outlines for the 3d view
@@ -938,23 +938,22 @@ async function addPocketPaths(paths, field, dist, border, tools, overlap, startD
 // grey contains one byte per pixel. The results are mirrored for stamps
 // Returns {sections, mesh, outlines, levels, thresholds}
 async function createContourPaths(command, width, height, depth, grey, cols, rows, tools){
-    const type = command.contourType.selected;
-    const isPocket = type == "Pocket", isStamp = type == "Engrave Stamp";
-    // clearing can only be disabled for the engrave types
+    const isPocket = command.type == "cmdGcodePocket", isStamp = !isPocket && command.stamp;
+    // clearing can only be disabled for engravings
     const useClearing = isPocket || command.clearing;
     const contourTool = tools.find(t => t.name == command.tool), clearTool = useClearing ? tools.find(t => t.name == command.clearTool) : null;
     if(!contourTool || (useClearing && !clearTool)) throw new Error("Tool not found");
     if(!(contourTool.diameter > 0 && (!useClearing || clearTool.diameter > 0))) throw new Error("The tool diameter has to be larger than 0.");
     if(useClearing && clearTool.type == "V-Bit") throw new Error("A V-Bit can not be used as clear tool.");
-    if(isPocket && contourTool.type == "V-Bit") throw new Error("Pockets can not be created with a V-Bit, use the type Engrave instead.");
-    if(!isPocket && contourTool.type != "V-Bit") throw new Error(type + " needs a V-Bit as tool.");
+    if(isPocket && contourTool.type == "V-Bit") throw new Error("Pockets can not be created with a V-Bit, use Gcode Engrave instead.");
+    if(!isPocket && contourTool.type != "V-Bit") throw new Error("Engraving needs a V-Bit as tool.");
     depth = Math.abs(depth);
     if(!(width > 0 && height > 0 && depth > 0)) throw new Error("The engrave size and depth have to be larger than 0.");
     const levelCount = command.levelCount;
     if(!(Number.isInteger(levelCount) && levelCount >= 2 && levelCount <= 256)) throw new Error("The level count has to be between 2 and 256.");
     const {levels, thresholds} = isPocket ? getAveragedLevels(grey, levelCount) : getUniformLevels(levelCount);
     const layerCount = levels.length - 1;
-    const step = depth / layerCount;    // only for the engrave types, the depth of a pocket level depends on its grey value
+    const step = depth / layerCount;    // only for engravings, the depth of a pocket level depends on its grey value
     if(useClearing && !(command.clearOverlap > 0 && command.clearOverlap <= 100)) throw new Error("The clear overlap has to be between 0 and 100 percent.");
     const clearLineDistance = useClearing ? clearTool.diameter * command.clearOverlap / 100 : 0;
     const space = isStamp ? command.space : 0;

@@ -6,6 +6,7 @@ let commandIdCount = 1;
 let stepHints = { "kernelSize": "2", "space": "0.05", "tolerance": "0.01", "boundsWidth": "any", "boundsHeight": "any", "boundsDiameter": "any" };
 // number settings shown as slider: [min, max, step]
 let sliderRanges = { "valley": [.05, 3, .05], "sensitivity": [0, 2, .05] };
+let gcodeCommands = ["cmdGcodeRelief", "cmdGcodePocket", "cmdGcodeEngrave"];
 let reservedCommandFields = ["type", "error", "id", "imageCache", "imageSliced", "done", "processing"];
 
 let inputFile = document.getElementById('fileInput');
@@ -118,7 +119,7 @@ heightSelector.addEventListener("change", (e)=>{onEngraveSettingsChange();});
 
 function onEngraveSettingsChange(){
     for(command of commandsQueue){
-        if(command.type == 'cmdCreateGcode' || command.type == 'cmdCreateContourGcode')
+        if(gcodeCommands.includes(command.type))
             command._changed = true;
     }
     updateImageCanvas();
@@ -167,11 +168,9 @@ function isHiddenSetting(command, key) {
     if (key == "boundsWidth" || key == "boundsHeight") return command.outputBounds.selected != "Quad";
     if (key == "boundsDiameter") return command.outputBounds.selected != "Circle";
     if (key == "valley" || key == "sensitivity") return command.pathType.selected != "Contour";
-    if (command.type != "cmdCreateContourGcode") return false;
-    let type = command.contourType.selected;
-    if (key == "space") return type != "Engrave Stamp";
-    if (key == "clearing") return type == "Pocket";
-    if (key == "clearTool" || key == "clearOverlap") return type != "Pocket" && !command.clearing;
+    if (command.type != "cmdGcodeEngrave") return false;
+    if (key == "space") return !command.stamp;
+    if (key == "clearTool" || key == "clearOverlap") return !command.clearing;
     return false;
 }
 
@@ -204,7 +203,7 @@ function updateInspector() {
                 break;
             case "string":
                 if (k == "tool")
-                    inspectorDiv.innerHTML += getToolSelector("Select tool", curCommand[k]);
+                    inspectorDiv.innerHTML += getToolSelector("Select tool", curCommand[k], k, curCommand.type == "cmdGcodeEngrave" ? "V-Bit" : null);
                 if (k == "clearTool")
                     inspectorDiv.innerHTML += getToolSelector("Select clear tool", curCommand[k], k);
                 break;
@@ -217,7 +216,7 @@ function updateInspector() {
                 console.log("Unmappable key type: " + (typeof curCommand[k]) + ". Can not edit");
         }
     }
-    if(curCommand.type == "cmdCreateGcode" || curCommand.type == "cmdCreateContourGcode"){    //adding the safe gcode button
+    if(gcodeCommands.includes(curCommand.type)){    //adding the safe gcode button
         inspectorDiv.innerHTML += '<hr class = "dashed"><p>Downlaod:</p><input type = "text" id = "filename" value = "filename.gcode"><button tpye = "button" id = "downloadGcodeButton">Download GCode</button>';
         if(curCommand._points3d)
             inspectorDiv.innerHTML += '<p>Path points: ' + curCommand._points3d.length + ' (' + curCommand._pointCount + ' before optimization' + (curCommand.outputBounds.selected == "None" ? '' : ' and output bounds') + ')</p>';
@@ -408,7 +407,7 @@ async function executeCommand(command, image){
         case "cmdHistEqualizationImage":
             command.imageCache = equalizeHistogram(image);
             break;
-        case "cmdCreateGcode":
+        case "cmdGcodeRelief":
             const {width, height} = getWorkSize(image);
             const createPath = {"Linear": createLinearPaths, "Circular": createCircularPath, "Contour": createContourPath}[command.pathType.selected];
             if(!createPath) throw new Error("Unkown path type " + command.pathType.selected);
@@ -427,7 +426,8 @@ async function executeCommand(command, image){
             command.imageCache = image;     //the image is shared with the previous command
             command.imageSliced = drawPathOnImage(image, command._pathBuffers, width, height);
             break;
-        case "cmdCreateContourGcode":
+        case "cmdGcodePocket":
+        case "cmdGcodeEngrave":
             await createContourGcode(command, image);
             break;
         default:
@@ -440,7 +440,7 @@ async function executeCommand(command, image){
 const EMPTY_BOUNDS_ERROR = "There is nothing to cut inside of the output bounds.";
 
 async function createContourGcode(command, image){
-    const isStamp = command.contourType.selected == "Engrave Stamp";
+    const isStamp = command.type == "cmdGcodeEngrave" && command.stamp;
     const {width, height} = getWorkSize(image);
     const bounds = getOutputBounds(command, width, height);
     const grey = await readGreyImage(image);
@@ -548,10 +548,12 @@ function getCommandDiv(command) {
             return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">CircPath</div>';
         case "cmdCreateContourPath":
             return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">ContPath</div>';
-        case "cmdCreateGcode":
-            return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">Gcode</div>';
-        case "cmdCreateContourGcode":
-            return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">ContGcode</div>';
+        case "cmdGcodeRelief":
+            return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">Relief</div>';
+        case "cmdGcodePocket":
+            return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">Pocket</div>';
+        case "cmdGcodeEngrave":
+            return '<div id = "cmdDiv' + String(command.id) + '" class = "cmdElement ' + additionalClasses + '">Engrave</div>';
         default:
             console.log("Unkown command: " + command);
             break;
@@ -623,7 +625,7 @@ function addCommand(type) {
             obj.pathAngle = 0;
             obj.tool = tools[0].name;
             break;
-        case "cmdCreateGcode":
+        case "cmdGcodeRelief":
             obj.tool = "Ball_3mm";  //default tool is the 3mm ball end
             obj.pathType = new Selectable(["Linear", "Circular", "Contour"]);
             obj.angle = 0;
@@ -636,10 +638,19 @@ function addCommand(type) {
             obj.tolerance = .01;
             addBoundsSettings(obj);
             break;
-        case "cmdCreateContourGcode":
-            obj.contourType = new Selectable(["Pocket", "Engrave", "Engrave Stamp"]);
+        case "cmdGcodePocket":
             obj.levelCount = 2;
             obj.tool = "Endmill_4mm";
+            obj.clearTool = "Endmill_4mm";
+            obj.clearOverlap = 80;
+            obj.stepdown = +engraveDepth.value;
+            obj.tolerance = .01;
+            addBoundsSettings(obj);
+            break;
+        case "cmdGcodeEngrave":
+            obj.stamp = false;  //mirrored and inverted for printing
+            obj.levelCount = 2;
+            obj.tool = "V-Bit_30deg";
             obj.clearing = true;
             obj.clearTool = "Endmill_4mm";
             obj.clearOverlap = 80;
